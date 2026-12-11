@@ -403,6 +403,8 @@ op_mode_t op_mode = MODE_AERO;   /* Aero is the verified-working path; STD-C
                                   * STD-C decode is confirmed on air. */
 int skip_c_channel = 0;       /* --skip-c-channel: don't decode OQPSK 8400 C-channel */
 unsigned long long channel_mask = 0; /* --channels=LIST: bit N = decode channel N; 0 = all */
+int samp_rate_explicit = 0;    /* -r given by the user (not auto) */
+int dry_run = 0;              /* --dry-run: print the plan and exit */
 
 static int channel_selected(int ch_id) {
     if (!channel_mask) return 1;
@@ -1279,6 +1281,25 @@ int main(int argc, char **argv) {
     /* Detect CPU features and wire up SIMD kernel function pointers. */
     simd_init(0);
 
+    /* --channels: reject unknown ids before any output thread starts. */
+    if (channel_mask) {
+        if (!satellite_name)
+            errx(1, "--channels needs --satellite (channel numbers come from "
+                    "the satellite's table)");
+        const satellite_t *s0 = satellite_lookup(satellite_name);
+        if (!s0)
+            errx(1, "Unknown satellite: %s (use --list-satellites)", satellite_name);
+        for (int id = 0; id < 64; id++) {
+            if (!channel_selected(id)) continue;
+            int found = 0;
+            for (int i = 0; i < s0->num_channels; i++)
+                if (s0->channels[i].channel_id == id) { found = 1; break; }
+            if (!found)
+                errx(1, "--channels: %s has no channel %d (see --list-satellites)",
+                     s0->name, id);
+        }
+    }
+
     /* Initialize feed output */
     feed_init();
 
@@ -1367,11 +1388,31 @@ int main(int argc, char **argv) {
         int rtl_c_only = 0;   /* RTL + --channels picked only C-channels */
         (void)rtl_c_only;
 
+        /* --mode=auto with --channels: the effective mode follows the
+         * selection, so an unselected STD-C (or Aero) channel can't widen
+         * the capture. */
+        if (op_mode == MODE_AUTO && channel_mask) {
+            int sel_stdc = 0, sel_aero = 0;
+            for (int i = 0; i < sat->num_channels; i++) {
+                const channel_def_t *cd = &sat->channels[i];
+                if (!channel_selected(cd->channel_id)) continue;
+                if (cd->type == CHAN_STDC_EGC) sel_stdc = 1; else sel_aero = 1;
+            }
+            op_mode = (sel_stdc && sel_aero) ? MODE_FULL
+                    : sel_stdc ? MODE_STDC : MODE_AERO;
+            fprintf(stderr, "Auto mode (from --channels): %s\n",
+                    op_mode == MODE_FULL ? "full (STD-C + Aero)"
+                    : op_mode == MODE_STDC ? "STD-C only" : "Aero only");
+        }
+
         /* Aero+C span on 4F3/3F5 exceeds RTL-SDR's ~2.88 MHz usable BW
          * because C-channels sit ~3 MHz below the aero cluster. Skip them. */
 #ifdef HAVE_RTLSDR
-        if (rtl_dev_index >= 0 && !skip_c_channel && samp_rate == 0 &&
+        if (rtl_dev_index >= 0 && !skip_c_channel &&
             op_mode != MODE_STDC && channel_mask) {
+            /* Runs whether or not -r was given: picking which group to tune
+             * to is independent of the rate. */
+            double rtl_limit = samp_rate > 0 ? samp_rate : 2400000.0;
             /* --channels given: plan the C-channel exclusion from what the
              * user selected, not the whole table. Tuning geometry still
              * comes from the full eligible group (see below), so a lone
@@ -1391,11 +1432,11 @@ int main(int argc, char **argv) {
                     if (cd->frequency < lo_c) lo_c = cd->frequency;
                     if (cd->frequency > hi_c) hi_c = cd->frequency;
                 }
-                if ((hi_c - lo_c) * 1.2 > 2400000.0)
+                if ((hi_c - lo_c) * 1.2 > rtl_limit)
                     errx(1, "--channels: selection mixes C-channels and P/H+ "
                             "channels on %s; together they span %.2f MHz, too "
-                            "wide for RTL-SDR. Pick one group.",
-                         sat->name, (hi_c - lo_c) / 1e6);
+                            "wide for RTL-SDR at %.3f MS/s. Pick one group.",
+                         sat->name, (hi_c - lo_c) / 1e6, rtl_limit / 1e6);
             } else if (sel_c) {
                 rtl_c_only = 1;     /* tune to the C-channel cluster */
             } else {
@@ -1569,6 +1610,26 @@ int main(int argc, char **argv) {
                         "capture (%.3f MHz +/- %.3f MHz)", id, cd->frequency / 1e6,
                      center_freq / 1e6, samp_rate / 2e6);
         }
+    }
+
+    if (dry_run) {
+        printf("mode=%s center=%.0f rate=%.0f channels=",
+               op_mode == MODE_AERO ? "aero" : op_mode == MODE_STDC ? "stdc"
+               : op_mode == MODE_FULL ? "full" : "auto",
+               center_freq, samp_rate);
+        int first = 1;
+        if (sat)
+            for (int i = 0; i < sat->num_channels; i++) {
+                const channel_def_t *cd = &sat->channels[i];
+                if (!channel_eligible(cd) || !channel_selected(cd->channel_id))
+                    continue;
+                if (fabs(cd->frequency - center_freq) > samp_rate / 2.0)
+                    continue;
+                printf("%s%d", first ? "" : ",", cd->channel_id);
+                first = 0;
+            }
+        printf("\n");
+        return 0;
     }
 
     /* Set up signal handler */

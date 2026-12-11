@@ -39,6 +39,8 @@ extern FILE *in_file;
 extern op_mode_t op_mode;
 extern int skip_c_channel;
 extern unsigned long long channel_mask;
+extern int samp_rate_explicit;
+extern int dry_run;
 extern double oqpsk_lockingbw;
 extern char *satellite_name;
 
@@ -156,6 +158,8 @@ static void usage(int exitcode) {
 "    --channels=LIST         decode only these channel numbers, e.g. 1-13 or 1,5,14-17\n"
 "                             (numbers as shown at startup / --list-satellites).\n"
 "                             Cuts CPU and power draw on small hosts.\n"
+"    --dry-run               print the planned mode/centre/rate/channels and exit\n"
+"                             without opening the SDR (for checking a command line)\n"
 "    --oqpsk-lockingbw=HZ    AFC search/pull-in bandwidth for OQPSK 10500 (default 10500).\n"
 "                             Try 20000-30000 if you see SDRReceiver+JAERO locking carriers\n"
 "                             that we don't (means drifted from nominal channel centres).\n"
@@ -270,6 +274,7 @@ void parse_options(int argc, char **argv) {
         OPT_AGC,
         OPT_SKIP_C_CHANNEL,
         OPT_CHANNELS,
+        OPT_DRY_RUN,
         OPT_OQPSK_LOCKINGBW,
         OPT_SPECTRUM,
     };
@@ -323,6 +328,7 @@ void parse_options(int argc, char **argv) {
         { "agc",                no_argument,       NULL, OPT_AGC },
         { "skip-c-channel",     no_argument,       NULL, OPT_SKIP_C_CHANNEL },
         { "channels",           required_argument, NULL, OPT_CHANNELS },
+        { "dry-run",            no_argument,       NULL, OPT_DRY_RUN },
         { "oqpsk-lockingbw",    required_argument, NULL, OPT_OQPSK_LOCKINGBW },
         { "ppm",                required_argument, NULL, 'p' },
         { NULL, 0, NULL, 0 },
@@ -411,6 +417,7 @@ void parse_options(int argc, char **argv) {
             /* Strip a leading '=' so both "-r=10000000" and "-r 10000000" work.
              * Otherwise optarg="=10000000" -> atof() returns 0 and forces auto */
             samp_rate = atof(optarg[0] == '=' ? optarg + 1 : optarg);
+            samp_rate_explicit = samp_rate > 0;
             break;
 
         case 'c':
@@ -621,6 +628,10 @@ void parse_options(int argc, char **argv) {
 
         case OPT_SKIP_C_CHANNEL:
             skip_c_channel = 1;
+            break;
+
+        case OPT_DRY_RUN:
+            dry_run = 1;
             break;
 
         case OPT_CHANNELS: {

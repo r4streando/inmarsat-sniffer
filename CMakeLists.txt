@@ -332,6 +332,11 @@ set_property(TARGET inmarsat-sniffer PROPERTY INTERPROCEDURAL_OPTIMIZATION TRUE)
 
 install(TARGETS inmarsat-sniffer DESTINATION bin)
 
+# Regression tests: `ctest` (or `make test`) from the build directory.
+enable_testing()
+add_test(NAME channels_option
+         COMMAND ${PROJECT_SOURCE_DIR}/tests/test_channels.sh $<TARGET_FILE:inmarsat-sniffer>)
+
 # CPack packaging
 set(CPACK_PACKAGE_NAME "inmarsat-sniffer")
 set(CPACK_PACKAGE_DESCRIPTION_SUMMARY "Inmarsat L-band STD-C and Aero decoder")
