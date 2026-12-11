@@ -1387,11 +1387,14 @@ int main(int argc, char **argv) {
 
         int rtl_c_only = 0;   /* RTL + --channels picked only C-channels */
         (void)rtl_c_only;
+        int rtl_sel_geom = 0; /* RTL + --channels mixed groups: tune to them */
+        (void)rtl_sel_geom;
 
-        /* --mode=auto with --channels: the effective mode follows the
-         * selection, so an unselected STD-C (or Aero) channel can't widen
-         * the capture. */
-        if (op_mode == MODE_AUTO && channel_mask) {
+        /* --mode=auto with --channels on a live SDR: the effective mode
+         * follows the selection, so an unselected STD-C (or Aero) channel
+         * can't widen the capture we tune. Not for file / VITA49 input:
+         * there the recording's geometry is fixed and must not move. */
+        if (op_mode == MODE_AUTO && channel_mask && live && !vita49_enabled) {
             int sel_stdc = 0, sel_aero = 0;
             for (int i = 0; i < sat->num_channels; i++) {
                 const channel_def_t *cd = &sat->channels[i];
@@ -1425,18 +1428,30 @@ int main(int argc, char **argv) {
                 if (cd->type == CHAN_AERO_8400) sel_c = 1; else sel_other = 1;
             }
             if (sel_c && sel_other) {
-                double lo_c = 1e12, hi_c = 0;
+                /* Width needed by the SELECTED channels: around the user's
+                 * -c if given, otherwise their own span plus margin. */
+                double lo_s = 1e12, hi_s = 0, lo_a = 1e12, hi_a = 0;
                 for (int i = 0; i < sat->num_channels; i++) {
                     const channel_def_t *cd = &sat->channels[i];
                     if (cd->type == CHAN_STDC_EGC) continue;
-                    if (cd->frequency < lo_c) lo_c = cd->frequency;
-                    if (cd->frequency > hi_c) hi_c = cd->frequency;
+                    if (cd->frequency < lo_a) lo_a = cd->frequency;
+                    if (cd->frequency > hi_a) hi_a = cd->frequency;
+                    if (!channel_selected(cd->channel_id)) continue;
+                    if (cd->frequency < lo_s) lo_s = cd->frequency;
+                    if (cd->frequency > hi_s) hi_s = cd->frequency;
                 }
-                if ((hi_c - lo_c) * 1.2 > rtl_limit)
-                    errx(1, "--channels: selection mixes C-channels and P/H+ "
-                            "channels on %s; together they span %.2f MHz, too "
-                            "wide for RTL-SDR at %.3f MS/s. Pick one group.",
-                         sat->name, (hi_c - lo_c) / 1e6, rtl_limit / 1e6);
+                double need = center_freq > 0
+                    ? 2.0 * fmax(fabs(lo_s - center_freq), fabs(hi_s - center_freq))
+                    : (hi_s - lo_s) * 1.2;
+                if (need > rtl_limit)
+                    errx(1, "--channels: the selected C-channels and P/H+ "
+                            "channels on %s need %.3f MHz, too wide for "
+                            "RTL-SDR at %.3f MS/s", sat->name, need / 1e6,
+                         rtl_limit / 1e6);
+                /* Fits. If the whole Aero table would not, tune to the
+                 * selection (2+ channels, so none sits at DC). */
+                if (center_freq == 0 && (hi_a - lo_a) * 1.2 > rtl_limit)
+                    rtl_sel_geom = 1;
             } else if (sel_c) {
                 rtl_c_only = 1;     /* tune to the C-channel cluster */
             } else {
@@ -1476,6 +1491,7 @@ int main(int argc, char **argv) {
              * recording's centre/rate must not move, and a single
              * selected channel must not land at DC. */
             if (rtl_c_only && cd->type != CHAN_AERO_8400) continue;
+            if (rtl_sel_geom && !channel_selected(cd->channel_id)) continue;
             if (cd->frequency < lo) lo = cd->frequency;
             if (cd->frequency > hi) hi = cd->frequency;
         }

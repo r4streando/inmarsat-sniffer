@@ -39,6 +39,9 @@ expect "file: --channels=17 keeps the same geometry" \
 expect "file: --channels=18 with C-channels kept" \
     "mode=aero center=1544507500 rate=3768000 channels=18" \
     $FILE --satellite=4F3 --channels=18
+expect "file: --mode=auto keeps the recording geometry" \
+    "mode=full center=1541888750 rate=10053000 channels=1" \
+    $FILE --satellite=4F3 --mode=auto --channels=1
 
 # Input validation.
 expect_fail "empty entry 1,,5"        $FILE --satellite=4F3 --channels=1,,5
@@ -71,6 +74,14 @@ if "$BIN" -i rtl-0 --satellite=4F3 --dry-run >/dev/null 2>&1; then
         "mode=aero center=1545100000 rate=1536000 channels=1" \
         $RTL --satellite=4F3 --channels=1 -c 1545100000
     expect_fail "rtl: mixed C + P/H+ too wide" $RTL --satellite=4F3 --channels=1,18
+    expect "rtl: AF1 mixed pair around explicit -c/-r" \
+        "mode=aero center=1546085000 rate=1024000 channels=5,6" \
+        $RTL --satellite=AF1 --channels=5,6 -c 1546085000 -r 1024000
+    expect "rtl: AF1 mixed pair, auto tuning" \
+        "mode=aero center=1545653750 rate=1536000 channels=5,6" \
+        $RTL --satellite=AF1 --channels=5,6
+    expect_fail "rtl: mixed pair outside explicit -c/-r" \
+        $RTL --satellite=AF1 --channels=1,6 -c 1546085000 -r 1024000
 else
     echo "skip RTL-SDR cases (built without RTL-SDR)"
 fi
