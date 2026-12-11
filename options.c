@@ -38,6 +38,7 @@ extern iq_format_t iq_format;
 extern FILE *in_file;
 extern op_mode_t op_mode;
 extern int skip_c_channel;
+extern unsigned long long channel_mask;
 extern double oqpsk_lockingbw;
 extern char *satellite_name;
 
@@ -152,6 +153,9 @@ static void usage(int exitcode) {
 "                             verified on-air. auto picks based on SDR bandwidth.\n"
 "    --skip-c-channel        skip OQPSK 8400 C-channel demods (voice/data bursts,\n"
 "                             rarely carry ACARS; saves ~50%% CPU on low-power hosts)\n"
+"    --channels=LIST         decode only these channel numbers, e.g. 1-13 or 1,5,14-17\n"
+"                             (numbers as shown at startup / --list-satellites).\n"
+"                             Cuts CPU and power draw on small hosts.\n"
 "    --oqpsk-lockingbw=HZ    AFC search/pull-in bandwidth for OQPSK 10500 (default 10500).\n"
 "                             Try 20000-30000 if you see SDRReceiver+JAERO locking carriers\n"
 "                             that we don't (means drifted from nominal channel centres).\n"
@@ -265,6 +269,7 @@ void parse_options(int argc, char **argv) {
         OPT_JAERO_FORMAT,
         OPT_AGC,
         OPT_SKIP_C_CHANNEL,
+        OPT_CHANNELS,
         OPT_OQPSK_LOCKINGBW,
         OPT_SPECTRUM,
     };
@@ -317,6 +322,7 @@ void parse_options(int argc, char **argv) {
         { "jaero-format",       optional_argument, NULL, OPT_JAERO_FORMAT },
         { "agc",                no_argument,       NULL, OPT_AGC },
         { "skip-c-channel",     no_argument,       NULL, OPT_SKIP_C_CHANNEL },
+        { "channels",           required_argument, NULL, OPT_CHANNELS },
         { "oqpsk-lockingbw",    required_argument, NULL, OPT_OQPSK_LOCKINGBW },
         { "ppm",                required_argument, NULL, 'p' },
         { NULL, 0, NULL, 0 },
@@ -616,6 +622,35 @@ void parse_options(int argc, char **argv) {
         case OPT_SKIP_C_CHANNEL:
             skip_c_channel = 1;
             break;
+
+        case OPT_CHANNELS: {
+            /* Comma-separated list of channel ids and ranges: 1-13,16 */
+            char *list = strdup(optarg), *save = NULL;
+            channel_mask = 0;
+            for (char *tok = strtok_r(list, ",", &save); tok;
+                 tok = strtok_r(NULL, ",", &save)) {
+                char *end;
+                long a = strtol(tok, &end, 10), b = a;
+                if (end == tok)
+                    errx(1, "--channels: bad entry '%s'", tok);
+                if (*end == '-') {
+                    char *s2 = end + 1;
+                    b = strtol(s2, &end, 10);
+                    if (end == s2)
+                        errx(1, "--channels: bad range '%s'", tok);
+                }
+                if (*end != '\0')
+                    errx(1, "--channels: bad entry '%s'", tok);
+                if (a < 0 || b > 63 || a > b)
+                    errx(1, "--channels: '%s' out of range (0-63)", tok);
+                for (long c = a; c <= b; c++)
+                    channel_mask |= 1ULL << c;
+            }
+            free(list);
+            if (!channel_mask)
+                errx(1, "--channels: empty list");
+            break;
+        }
 
         case OPT_OQPSK_LOCKINGBW:
             oqpsk_lockingbw = atof(optarg);

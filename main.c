@@ -402,6 +402,13 @@ op_mode_t op_mode = MODE_AERO;   /* Aero is the verified-working path; STD-C
                                   * and full require explicit opt-in until
                                   * STD-C decode is confirmed on air. */
 int skip_c_channel = 0;       /* --skip-c-channel: don't decode OQPSK 8400 C-channel */
+unsigned long long channel_mask = 0; /* --channels=LIST: bit N = decode channel N; 0 = all */
+
+static int channel_selected(int ch_id) {
+    if (!channel_mask) return 1;
+    if (ch_id < 0 || ch_id > 63) return 0;
+    return (channel_mask >> ch_id) & 1ULL;
+}
 double oqpsk_lockingbw = 0;   /* --oqpsk-lockingbw=HZ: override default 10500 AFC range */
 char *satellite_name = NULL;
 
@@ -688,6 +695,9 @@ static const char *get_stdc_type_str(stdc_msg_type_t type) {
 /* Try to add a dynamically discovered downlink channel */
 static void try_add_dynamic_channel(double freq_mhz) {
     if (!channelizer || op_mode == MODE_STDC)
+        return;
+    /* --channels given: user wants exactly that list, no extras */
+    if (channel_mask)
         return;
 
     double freq_hz = freq_mhz * 1e6;
@@ -1379,6 +1389,7 @@ int main(int argc, char **argv) {
             if (op_mode == MODE_AERO && cd->type == CHAN_STDC_EGC) continue;
             if (op_mode == MODE_STDC && cd->type != CHAN_STDC_EGC) continue;
             if (skip_c_channel && cd->type == CHAN_AERO_8400) continue;
+            if (!channel_selected(cd->channel_id)) continue;
             if (cd->frequency < lo) lo = cd->frequency;
             if (cd->frequency > hi) hi = cd->frequency;
         }
@@ -1585,6 +1596,8 @@ int main(int argc, char **argv) {
                 continue;
             if (skip_c_channel && cd->type == CHAN_AERO_8400)
                 continue;
+            if (!channel_selected(cd->channel_id))
+                continue;
             /* OQPSK channels included for ZMQ audio output */
 
             if (channelizer_add_channel(channelizer, cd->frequency,
@@ -1592,6 +1605,9 @@ int main(int argc, char **argv) {
                 added++;
             }
         }
+        if (channel_mask && added == 0)
+            errx(1, "--channels: none of the listed channels exist for %s "
+                    "in this mode (see --list-satellites)", sat->name);
         long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
         fprintf(stderr, "Active channels: %d (%ld CPU cores)\n",
                 added, ncpu > 0 ? ncpu : 1);
@@ -1603,6 +1619,7 @@ int main(int argc, char **argv) {
             if (op_mode == MODE_AERO && cd->type == CHAN_STDC_EGC) continue;
             if (op_mode == MODE_STDC && cd->type != CHAN_STDC_EGC) continue;
             if (skip_c_channel && cd->type == CHAN_AERO_8400) continue;
+            if (!channel_selected(cd->channel_id)) continue;
             const char *label;
             int baud = 0;
             switch (cd->type) {
