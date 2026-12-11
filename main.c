@@ -409,6 +409,14 @@ static int channel_selected(int ch_id) {
     if (ch_id < 0 || ch_id > 63) return 0;
     return (channel_mask >> ch_id) & 1ULL;
 }
+
+/* Channel passes the mode / --skip-c-channel filters (ignores --channels). */
+static int channel_eligible(const channel_def_t *cd) {
+    if (op_mode == MODE_AERO && cd->type == CHAN_STDC_EGC) return 0;
+    if (op_mode == MODE_STDC && cd->type != CHAN_STDC_EGC) return 0;
+    if (skip_c_channel && cd->type == CHAN_AERO_8400) return 0;
+    return 1;
+}
 double oqpsk_lockingbw = 0;   /* --oqpsk-lockingbw=HZ: override default 10500 AFC range */
 char *satellite_name = NULL;
 
@@ -1356,10 +1364,44 @@ int main(int argc, char **argv) {
                 sat->name, sat->region,
                 fabs(sat->position), sat->position < 0 ? "W" : "E");
 
+        int rtl_c_only = 0;   /* RTL + --channels picked only C-channels */
+        (void)rtl_c_only;
+
         /* Aero+C span on 4F3/3F5 exceeds RTL-SDR's ~2.88 MHz usable BW
          * because C-channels sit ~3 MHz below the aero cluster. Skip them. */
 #ifdef HAVE_RTLSDR
         if (rtl_dev_index >= 0 && !skip_c_channel && samp_rate == 0 &&
+            op_mode != MODE_STDC && channel_mask) {
+            /* --channels given: plan the C-channel exclusion from what the
+             * user selected, not the whole table. Tuning geometry still
+             * comes from the full eligible group (see below), so a lone
+             * selected channel is never parked at the RTL's DC spike. */
+            int sel_c = 0, sel_other = 0;
+            for (int i = 0; i < sat->num_channels; i++) {
+                const channel_def_t *cd = &sat->channels[i];
+                if (cd->type == CHAN_STDC_EGC || !channel_selected(cd->channel_id))
+                    continue;
+                if (cd->type == CHAN_AERO_8400) sel_c = 1; else sel_other = 1;
+            }
+            if (sel_c && sel_other) {
+                double lo_c = 1e12, hi_c = 0;
+                for (int i = 0; i < sat->num_channels; i++) {
+                    const channel_def_t *cd = &sat->channels[i];
+                    if (cd->type == CHAN_STDC_EGC) continue;
+                    if (cd->frequency < lo_c) lo_c = cd->frequency;
+                    if (cd->frequency > hi_c) hi_c = cd->frequency;
+                }
+                if ((hi_c - lo_c) * 1.2 > 2400000.0)
+                    errx(1, "--channels: selection mixes C-channels and P/H+ "
+                            "channels on %s; together they span %.2f MHz, too "
+                            "wide for RTL-SDR. Pick one group.",
+                         sat->name, (hi_c - lo_c) / 1e6);
+            } else if (sel_c) {
+                rtl_c_only = 1;     /* tune to the C-channel cluster */
+            } else {
+                skip_c_channel = 1; /* nothing selected needs C-channels */
+            }
+        } else if (rtl_dev_index >= 0 && !skip_c_channel && samp_rate == 0 &&
             op_mode != MODE_STDC) {
             double aero_lo = 1e12, aero_hi = 0;
             for (int i = 0; i < sat->num_channels; i++) {
@@ -1389,7 +1431,10 @@ int main(int argc, char **argv) {
             if (op_mode == MODE_AERO && cd->type == CHAN_STDC_EGC) continue;
             if (op_mode == MODE_STDC && cd->type != CHAN_STDC_EGC) continue;
             if (skip_c_channel && cd->type == CHAN_AERO_8400) continue;
-            if (!channel_selected(cd->channel_id)) continue;
+            /* --channels deliberately does NOT narrow the geometry: a
+             * recording's centre/rate must not move, and a single
+             * selected channel must not land at DC. */
+            if (rtl_c_only && cd->type != CHAN_AERO_8400) continue;
             if (cd->frequency < lo) lo = cd->frequency;
             if (cd->frequency > hi) hi = cd->frequency;
         }
@@ -1502,6 +1547,30 @@ int main(int argc, char **argv) {
     fprintf(stderr, "Center: %.3f MHz  Rate: %.3f MHz\n",
             center_freq / 1e6, samp_rate / 1e6);
 
+    /* --channels: every listed id must exist, pass the mode filters and be
+     * inside the capture bandwidth. Checked here, before the SDR opens. */
+    if (channel_mask) {
+        if (!sat)
+            errx(1, "--channels needs --satellite (channel numbers come from "
+                    "the satellite's table)");
+        for (int id = 0; id < 64; id++) {
+            if (!channel_selected(id)) continue;
+            const channel_def_t *cd = NULL;
+            for (int i = 0; i < sat->num_channels; i++)
+                if (sat->channels[i].channel_id == id) { cd = &sat->channels[i]; break; }
+            if (!cd)
+                errx(1, "--channels: %s has no channel %d (see --list-satellites)",
+                     sat->name, id);
+            if (!channel_eligible(cd))
+                errx(1, "--channels: channel %d (%.4f MHz) is excluded by the "
+                        "current mode / --skip-c-channel", id, cd->frequency / 1e6);
+            if (fabs(cd->frequency - center_freq) > samp_rate / 2.0)
+                errx(1, "--channels: channel %d (%.4f MHz) is outside the "
+                        "capture (%.3f MHz +/- %.3f MHz)", id, cd->frequency / 1e6,
+                     center_freq / 1e6, samp_rate / 2e6);
+        }
+    }
+
     /* Set up signal handler */
     struct sigaction sa = { .sa_sigaction = sig_handler, .sa_flags = SA_SIGINFO };
     sigaction(SIGINT, &sa, NULL);
@@ -1577,6 +1646,9 @@ int main(int argc, char **argv) {
             errx(1, "Failed to create channelizer");
 
         int added = 0;
+        if (sat->num_channels > 128)
+            errx(1, "internal: channel table too large");
+        unsigned char ch_added[128] = {0};
         for (int i = 0; i < sat->num_channels; i++) {
             const channel_def_t *cd = &sat->channels[i];
 
@@ -1603,23 +1675,25 @@ int main(int argc, char **argv) {
             if (channelizer_add_channel(channelizer, cd->frequency,
                                          cd->type, cd->channel_id) == 0) {
                 added++;
+                ch_added[i] = 1;
+            } else {
+                fprintf(stderr, "Channel %d (%.3f MHz): failed to register\n",
+                        cd->channel_id, cd->frequency / 1e6);
             }
         }
-        if (channel_mask && added == 0)
-            errx(1, "--channels: none of the listed channels exist for %s "
-                    "in this mode (see --list-satellites)", sat->name);
+        if (channel_mask) {
+            for (int i = 0; i < sat->num_channels; i++)
+                if (channel_selected(sat->channels[i].channel_id) && !ch_added[i])
+                    errx(1, "--channels: channel %d could not be set up",
+                         sat->channels[i].channel_id);
+        }
         long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
         fprintf(stderr, "Active channels: %d (%ld CPU cores)\n",
                 added, ncpu > 0 ? ncpu : 1);
         /* Per-channel summary — always on, short form */
         for (int i = 0; i < sat->num_channels; i++) {
             const channel_def_t *cd = &sat->channels[i];
-            double offset = fabs(cd->frequency - center_freq);
-            if (offset > samp_rate / 2.0) continue;
-            if (op_mode == MODE_AERO && cd->type == CHAN_STDC_EGC) continue;
-            if (op_mode == MODE_STDC && cd->type != CHAN_STDC_EGC) continue;
-            if (skip_c_channel && cd->type == CHAN_AERO_8400) continue;
-            if (!channel_selected(cd->channel_id)) continue;
+            if (!ch_added[i]) continue;
             const char *label;
             int baud = 0;
             switch (cd->type) {
@@ -1656,7 +1730,7 @@ int main(int argc, char **argv) {
         /* STD-C demod/decode chain if an EGC channel is active */
         for (int i = 0; i < sat->num_channels; i++) {
             if (sat->channels[i].type == CHAN_STDC_EGC &&
-                (op_mode != MODE_AERO)) {
+                (op_mode != MODE_AERO) && ch_added[i]) {
                 double output_rate = channelizer_output_rate(channelizer, sat->channels[i].channel_id);
                 if (output_rate <= 0) output_rate = 19200.0;
                 stdc_decoder = stdc_decoder_create(stdc_message_cb, NULL);
@@ -1672,6 +1746,7 @@ int main(int argc, char **argv) {
         if (op_mode != MODE_STDC) {
             int have_aero = 0;
             for (int i = 0; i < sat->num_channels; i++) {
+                if (!ch_added[i]) continue;
                 if (sat->channels[i].type == CHAN_AERO_600 ||
                     sat->channels[i].type == CHAN_AERO_1200 ||
                     sat->channels[i].type == CHAN_AERO_8400 ||

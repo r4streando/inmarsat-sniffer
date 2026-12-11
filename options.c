@@ -625,10 +625,14 @@ void parse_options(int argc, char **argv) {
 
         case OPT_CHANNELS: {
             /* Comma-separated list of channel ids and ranges: 1-13,16 */
-            char *list = strdup(optarg), *save = NULL;
+            char *list = strdup(optarg);
             channel_mask = 0;
-            for (char *tok = strtok_r(list, ",", &save); tok;
-                 tok = strtok_r(NULL, ",", &save)) {
+            /* Split by hand: strtok would silently swallow "1,,5" / "1,". */
+            for (char *tok = list, *next; tok; tok = next) {
+                next = strchr(tok, ',');
+                if (next) *next++ = '\0';
+                if (*tok == '\0')
+                    errx(1, "--channels: empty entry in '%s'", optarg);
                 char *end;
                 long a = strtol(tok, &end, 10), b = a;
                 if (end == tok)
@@ -641,7 +645,9 @@ void parse_options(int argc, char **argv) {
                 }
                 if (*end != '\0')
                     errx(1, "--channels: bad entry '%s'", tok);
-                if (a < 0 || b > 63 || a > b)
+                if (a > b)
+                    errx(1, "--channels: backwards range '%s'", tok);
+                if (a < 0 || b > 63)
                     errx(1, "--channels: '%s' out of range (0-63)", tok);
                 for (long c = a; c <= b; c++)
                     channel_mask |= 1ULL << c;
