@@ -45,10 +45,10 @@ static const channel_def_t channels_4f3[] = {
     { 1545075000.0, CHAN_AERO_1200, 13 },   /* AMER, ARINC/SITA, Paumalu HI     */
 
     /* Aero-H+ 10500 baud */
-    { 1546005000.0, CHAN_AERO_10500, 14 },  /* AMER, ARINC/SITA, Paumalu HI     */
-    { 1546020000.0, CHAN_AERO_10500, 15 },  /* AMER, ARINC/SITA, Paumalu HI     */
-    { 1546062500.0, CHAN_AERO_10500, 16 },  /* AORW, ARINC/SITA, Laurentides CA */
-    { 1546077500.0, CHAN_AERO_10500, 17 },  /* AORW, ARINC/SITA, Laurentides CA */
+    { 1545320000.0, CHAN_AERO_10500, 14 },  /* AMER, ARINC/SITA, Paumalu HI     */
+    { 1545332500.0, CHAN_AERO_10500, 15 },  /* AMER, ARINC/SITA, Paumalu HI     */
+    { 1546062500.0, CHAN_AERO_10500, 16 },  /* AORW, ARINC,      Laurentides CA */
+    { 1546077500.0, CHAN_AERO_10500, 17 },  /* AORW, SITA,       Laurentides CA */
 
     /* Aero 8400 baud C-channel (AMBE voice + data) */
     { 1542937500.0, CHAN_AERO_8400, 18 },   /* AMER, ARINC/SITA, Paumalu HI     */
