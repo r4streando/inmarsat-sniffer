@@ -338,6 +338,13 @@ static void chan_init_thread(jaero_chan_t *jc)
 #include <libacars/json.h>
 #include <libacars/version.h>
 static la_reasm_ctx *acars_reasm_ctx = NULL;
+/* Every Aero channel runs its decoder on its own worker thread, so
+ * jaero_acars_data_cb() can run on several threads at once. libacars
+ * reassembly contexts are not thread-safe, and neither are the shared
+ * position tracks or the multi-line console output, so the libacars
+ * section of the callback runs under this lock. Messages arrive a few
+ * per second at most, so the serialization costs nothing measurable. */
+static pthread_mutex_t acars_cb_lock = PTHREAD_MUTEX_INITIALIZER;
 
 /* Walk an ADS-C msg's tag list for basic-report (7/9/10/18/19/20) with a
  * plausible lat/lon, plus optional earth/air reference (tags 14/15) for
@@ -847,6 +854,7 @@ static void jaero_acars_data_cb(const uint8_t *data, int len,
         if ((data[i] & 0x7F) == 0x01) { soh_idx = i; break; }
     }
     if (soh_idx >= 0 && len - soh_idx > 13) {
+        pthread_mutex_lock(&acars_cb_lock);
         const uint8_t *acars_start = data + soh_idx + 1;
         int acars_len = len - soh_idx - 1;
         struct timeval tv;
@@ -855,8 +863,14 @@ static void jaero_acars_data_cb(const uint8_t *data, int len,
         tv.tv_sec = ts.tv_sec;
         tv.tv_usec = ts.tv_nsec / 1000;
 
+        /* Direction must match the reception: libacars uses it to pick the
+         * uplink/downlink grammar (ADS-C, CPDLC) and to extract the uplink
+         * sublabel/MFI ("- #MD/A6 ..."). L-band P-channel traffic is
+         * ground->aircraft, so a fixed AIR2GND made uplinks fail to decode. */
         la_proto_node *tree = la_acars_parse_and_reassemble(
-            acars_start, acars_len, LA_MSG_DIR_AIR2GND, acars_reasm_ctx, tv);
+            acars_start, acars_len,
+            downlink ? LA_MSG_DIR_AIR2GND : LA_MSG_DIR_GND2AIR,
+            acars_reasm_ctx, tv);
 
         if (tree) {
             la_proto_node *acars_node = la_proto_tree_find_acars(tree);
@@ -1017,6 +1031,7 @@ static void jaero_acars_data_cb(const uint8_t *data, int len,
             }
             la_proto_tree_destroy(tree);
         }
+        pthread_mutex_unlock(&acars_cb_lock);
     }
 #endif
 }
