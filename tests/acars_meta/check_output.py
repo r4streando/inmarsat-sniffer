@@ -109,6 +109,8 @@ def parse(path):
                 blocks[cur] = {}
             elif line.startswith("JSON "):
                 blocks[cur]["json"] = line[5:]
+            elif line.startswith("JSONLEN "):
+                blocks[cur]["jsonlen"] = int(line[8:])
             elif line.startswith("JAERO "):
                 blocks[cur]["jaero"] = line[6:]
             elif line.startswith("POS "):
@@ -145,6 +147,16 @@ def main():
         exp = EXPECT.get(name)
         check("error" not in n, f"{name}: {n.get('error')}")
         rawj = n.get("json", "")
+        # Wire-level integrity: the printed record must be the complete
+        # datagram, byte for byte (driver rejects NUL / line breaks and
+        # reports the received length), in both builds.
+        for side, blk in (("new", n), ("base", b)):
+            rj = blk.get("json", "")
+            check(not rj.startswith("(invalid"), f"{name}: {side} datagram {rj}")
+            if rj and not rj.startswith("("):
+                check(blk.get("jsonlen") == len(rj.encode("utf-8")),
+                      f"{name}: {side} JSON line is {len(rj.encode('utf-8'))} bytes, "
+                      f"datagram was {blk.get('jsonlen')}")
         # 1. golden diff and legacy output
         if rawj.startswith("("):
             check(rawj == b.get("json"), f"{name}: new {rawj!r} base {b.get('json')!r}")

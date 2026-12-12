@@ -43,6 +43,7 @@
 #include <libacars/version.h>
 
 #include <dlfcn.h>
+#include <stdarg.h>
 
 #include "feed.h"
 #include "acars_position.h"
@@ -95,12 +96,67 @@ static int bind_loopback(int *port) {
     return s;
 }
 
+/* Receive one datagram. Returns its full length on the wire (MSG_TRUNC),
+ * -1 if none arrived. Never treats the payload as a C string: callers
+ * get the byte count and must validate the bytes themselves. */
 static int recv_one(int s, char *buf, int cap) {
-    ssize_t n = recv(s, buf, (size_t)cap - 1, 0);
+    ssize_t n = recv(s, buf, (size_t)cap - 1, MSG_TRUNC);
     if (n < 0) return -1;
-    buf[n] = '\0';
+    buf[n < cap - 1 ? n : cap - 1] = '\0';
     return (int)n;
 }
+
+static void fail_setup(const char *fmt, ...) __attribute__((format(printf, 1, 2), noreturn));
+static void fail_setup(const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    fputs("FIXTURE-SETUP-ERROR: ", stderr);
+    vfprintf(stderr, fmt, ap);
+    fputc('\n', stderr);
+    va_end(ap);
+    fflush(stdout);
+    exit(3);
+}
+
+/* Print a JSON datagram losslessly or flag it. A valid record contains no
+ * NUL and no raw line break, so the printed line plus JSONLEN (the exact
+ * received byte count) reconstructs the datagram exactly; the checker
+ * compares the two. */
+static void print_json_datagram(const char *buf, int n, int cap) {
+    if (n < 0) { printf("JSON (none)\n"); return; }
+    if (n > cap - 1) {
+        printf("JSON (invalid: %d-byte datagram larger than the receive buffer)\n", n);
+        return;
+    }
+    const char *nul = memchr(buf, '\0', (size_t)n);
+    if (nul) {
+        printf("JSON (invalid: NUL byte at offset %d of %d)\n", (int)(nul - buf), n);
+        return;
+    }
+    if (memchr(buf, '\n', (size_t)n) || memchr(buf, '\r', (size_t)n)) {
+        printf("JSON (invalid: line break in %d-byte datagram)\n", n);
+        return;
+    }
+    fputs("JSON ", stdout);
+    fwrite(buf, 1, (size_t)n, stdout);
+    printf("\nJSONLEN %d\n", n);
+}
+
+#ifdef SELFTEST_TRAILING_NUL
+/* Self-test only (selftest.sh): reproduce the review's wire mutation by
+ * sending the ul_sublabel_mfi JSON record with one trailing NUL byte. */
+ssize_t __real_sendto(int, const void *, size_t, int, const struct sockaddr *, socklen_t);
+ssize_t __wrap_sendto(int fd, const void *b, size_t len, int fl,
+                      const struct sockaddr *to, socklen_t tl) {
+    static char tmp[70000];
+    if (len < sizeof(tmp) - 1 && memmem(b, len, "\"msg_text\":\"FREE TEXT\"", 22)) {
+        memcpy(tmp, b, len);
+        tmp[len] = '\0';
+        return __real_sendto(fd, tmp, len + 1, fl, to, tl) - 1;
+    }
+    return __real_sendto(fd, b, len, fl, to, tl);
+}
+#endif
 
 static void print_escaped(const char *s, int n) {
     for (int i = 0; i < n; i++) {
@@ -119,12 +175,12 @@ static int emit(const char *name, const aero_message_t *m) {
     printf("== %s\n", name);
     feed_aero_message(m);
     int n = recv_one(json_sock, buf, sizeof(buf));
-    if (n < 0) printf("JSON (none)\n");
-    else printf("JSON %s\n", buf);
+    print_json_datagram(buf, n, (int)sizeof(buf));
     int len = n;
     n = recv_one(jaero_sock, buf, sizeof(buf));
     printf("JAERO ");
     if (n < 0) printf("(none)");
+    else if (n > (int)sizeof(buf) - 1) printf("(invalid: oversized datagram)");
     else print_escaped(buf, n);
     putchar('\n');
     fflush(stdout);
@@ -274,18 +330,41 @@ static void run_acars_fixtures(void) {
     la_reasm_ctx_destroy(ctx);
 }
 
-/* Record length for m (meta cleared), measured through the real path. */
-static int probe_len(aero_message_t m) {
+/* Record length for m (meta cleared), measured through the real path.
+ * Fails the run at once if the probe record does not arrive or has an
+ * implausible length: every padding computation below depends on it.
+ * FEED_DRIVER_FAIL_PROBE=1 forces the failure (selftest.sh). */
+static int probe_len(aero_message_t m, const char *what) {
     static char buf[70000];
     set_meta(&m, "", "");
     feed_aero_message(&m);
     int n = recv_one(json_sock, buf, sizeof(buf));
-    recv_one(jaero_sock, buf, sizeof(buf));
+    int j = recv_one(jaero_sock, buf, sizeof(buf));
+    const char *force = getenv("FEED_DRIVER_FAIL_PROBE");
+    if (force && force[0] == '1') n = -1;
+    if (n <= 0 || n > 8191)
+        fail_setup("length probe for %s returned %d (expected 1..8191)", what, n);
+    if (j <= 0)
+        fail_setup("length probe for %s: legacy datagram missing", what);
     return n;
 }
 
+/* base + (target - measured), checked against [lo, hi] before any use. */
+static size_t checked_pad(long base, long target, long measured, long lo, long hi,
+                          const char *what) {
+    long v = base + (target - measured);
+    if (v < lo || v > hi)
+        fail_setup("%s: padding %ld outside %ld..%ld (target %ld, probe %ld)",
+                   what, v, lo, hi, target, measured);
+    return (size_t)v;
+}
+
+#define TREE_PAD_MAX 20000L
+
 static char *tree_with_pad(size_t pad) {
+    if (pad > (size_t)TREE_PAD_MAX) fail_setup("tree padding %zu too large", pad);
     char *t = malloc(pad + 16);
+    if (!t) fail_setup("out of memory for %zu-byte tree", pad);
     memcpy(t, "{\"pad\":\"", 8);
     memset(t + 8, 'x', pad);
     memcpy(t + 8 + pad, "\"}", 3);
@@ -305,12 +384,13 @@ static void run_boundaries(void) {
         size_t p0 = 100;
         char *t0 = tree_with_pad(p0);
         m.arinc622_json = t0;
-        int l0 = probe_len(m);
-        free(t0);
-        char *t = tree_with_pad(p0 + (size_t)(tree_targets[i] - l0));
-        m.arinc622_json = t;
         char name[64];
         snprintf(name, sizeof(name), "boundary_tree_%d", tree_targets[i]);
+        int l0 = probe_len(m, name);
+        free(t0);
+        char *t = tree_with_pad(checked_pad((long)p0, tree_targets[i], l0,
+                                            0, TREE_PAD_MAX, name));
+        m.arinc622_json = t;
         emit(name, &m);
         free(t);
     }
@@ -328,11 +408,12 @@ static void run_boundaries(void) {
         set_meta(&m, "MD", "A6");
         memset(station, 'S', 10); station[10] = '\0';
         station_id = station;
-        int l0 = probe_len(m);
-        size_t sl = 10 + (size_t)(notree_targets[i] - l0);
-        memset(station, 'S', sl); station[sl] = '\0';
         char name[64];
         snprintf(name, sizeof(name), "boundary_notree_%d", notree_targets[i]);
+        int l0 = probe_len(m, name);
+        size_t sl = checked_pad(10, notree_targets[i], l0, 0,
+                                (long)sizeof(station) - 1, name);
+        memset(station, 'S', sl); station[sl] = '\0';
         emit(name, &m);
     }
 
@@ -343,8 +424,9 @@ static void run_boundaries(void) {
     set_meta(&m, "MD", "A6");
     memset(station, 'S', 10); station[10] = '\0';
     station_id = station;
-    int l0 = probe_len(m);
-    size_t sl = 10 + (size_t)(8170 - l0);
+    int l0 = probe_len(m, "boundary_both_dropped");
+    size_t sl = checked_pad(10, 8170, l0, 0, (long)sizeof(station) - 1,
+                            "boundary_both_dropped");
     memset(station, 'S', sl); station[sl] = '\0';
     char *big = tree_with_pad(9000);
     m.arinc622_json = big;
