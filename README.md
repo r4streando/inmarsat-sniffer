@@ -212,6 +212,16 @@ inmarsat-sniffer -i rtl-0 --satellite=4F3 --feed --station-id=MY-STATION
 inmarsat-sniffer -i rtl-0 --satellite=4F3 --udp=127.0.0.1:5555
 ```
 
+Aero records use the JAERO JSONdump layout. As an inmarsat-sniffer extension
+(JAERO itself does not emit them), `isu.acars` can also carry the H1
+`sublabel` and `mfi` that libacars removes from the start of `msg_text`
+(two-character strings, placed right after `msg_text`, omitted when absent).
+They are omitted for completed multiblock reassemblies, where libacars only
+reports the final block's values. When a record would exceed the 8192-byte
+buffer, content is dropped in this order: `sublabel`/`mfi` first, then the
+embedded `arinc622` tree (with `sublabel`/`mfi` restored if they now fit),
+then both; each omission is logged on stderr.
+
 ### JAERO text format 3
 
 ```bash

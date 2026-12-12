@@ -24,6 +24,19 @@ void feed_stdc_message(const stdc_message_t *msg);
  * Output format is compatible with JAERO's JSON feed. */
 void feed_aero_message(const aero_message_t *msg);
 
+/* What feed_format_aero_json() had to leave out of a record. */
+#define FEED_AERO_OMIT_TREE         0x1u  /* embedded libacars tree (size) */
+#define FEED_AERO_OMIT_META_SIZE    0x2u  /* sublabel/mfi (size) */
+#define FEED_AERO_OMIT_META_INVALID 0x4u  /* sublabel/mfi not representable */
+
+/* Format one JAERO JSONdump record into buf (no I/O, no clock), as sent by
+ * feed_aero_message(). Returns the record length, or -1 if no variant
+ * fits in cap. See feed.c for the fallback priority. omitted and
+ * first_len (length of the full record) may be NULL. */
+int feed_format_aero_json(const aero_message_t *msg, const char *station,
+                          long sec, long usec, char *buf, size_t cap,
+                          unsigned *omitted, int *first_len);
+
 /* Shut down the feed subsystem. */
 void feed_shutdown(void);
 

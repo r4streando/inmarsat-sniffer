@@ -312,22 +312,74 @@ void feed_stdc_message(const stdc_message_t *msg) {
         send_json(buf, pos);
 }
 
-void feed_aero_message(const aero_message_t *msg) {
-    if (!initialized) return;
-    if (!feed_enabled && udp_count == 0) return;
+/* Strict JSON string escaping for short optional fields. Unlike
+ * json_escape() it never truncates and never drops characters: control
+ * characters become \u00XX, and it fails (-1) instead of losing data when
+ * the output does not fit or a byte is not 7-bit ASCII (libacars strips
+ * parity, so that would mean the value is not what libacars produced). */
+static int json_escape_strict(char *out, size_t cap, const char *in) {
+    size_t pos = 0;
+    for (const unsigned char *p = (const unsigned char *)in; *p; p++) {
+        unsigned char c = *p;
+        char tmp[7];
+        int n;
+        if (c >= 0x80) return -1;
+        if (c == '"' || c == '\\') {
+            tmp[0] = '\\'; tmp[1] = (char)c; n = 2;
+        } else if (c < 0x20) {
+            n = snprintf(tmp, sizeof(tmp), "\\u%04x", c);
+        } else {
+            tmp[0] = (char)c; n = 1;
+        }
+        if (pos + (size_t)n >= cap) return -1;
+        memcpy(out + pos, tmp, (size_t)n);
+        pos += (size_t)n;
+    }
+    if (cap == 0) return -1;
+    out[pos] = '\0';
+    return (int)pos;
+}
 
-    char buf[8192];
+/* Build one JSONdump record. Returns the record length, or -1 if not even
+ * the smallest variant fits in cap. *omitted reports what had to be left
+ * out (FEED_AERO_OMIT_*) and *first_len the length of the full record.
+ *
+ * Fallback priority when the record does not fit (oldest content first):
+ *   1. full record: embedded libacars tree + sublabel/mfi
+ *   2. tree kept, sublabel/mfi dropped: the decoded tree available before
+ *      sublabel/mfi existed is never sacrificed for the new metadata
+ *   3. tree dropped (the pre-existing fallback), sublabel/mfi kept
+ *   4. tree and sublabel/mfi dropped: identical to the pre-existing
+ *      fallback output, so the metadata can never cause a drop
+ * Variants that would repeat an earlier one are skipped. */
+int feed_format_aero_json(const aero_message_t *msg, const char *station,
+                          long sec, long usec, char *buf, size_t cap,
+                          unsigned *omitted, int *first_len) {
     char escaped[4096];
     json_escape(escaped, sizeof(escaped), msg->text, msg->text_len);
 
-    /* Split timestamp into sec / usec for JAERO JSONdump schema */
-    struct timespec ts;
-    clock_gettime(CLOCK_REALTIME, &ts);
-    long sec  = (long)ts.tv_sec;
-    long usec = ts.tv_nsec / 1000;
+    const char *sid = station ? station : "";
+    if (omitted) *omitted = 0;
+    if (first_len) *first_len = -1;
 
-    extern char *station_id;
-    const char *sid = station_id ? station_id : "";
+    /* Optional sublabel/mfi, strictly escaped. Worst case is \u00XX per
+     * character. An unrepresentable value is omitted, never mangled. */
+    char sub_esc[16] = "", mfi_esc[16] = "";
+    int have_sub = 0, have_mfi = 0;
+    if (msg->sublabel[0]) {
+        if (json_escape_strict(sub_esc, sizeof(sub_esc), msg->sublabel) > 0) {
+            have_sub = 1;
+            if (msg->mfi[0]) {
+                if (json_escape_strict(mfi_esc, sizeof(mfi_esc), msg->mfi) > 0)
+                    have_mfi = 1;
+                else if (omitted)
+                    *omitted |= FEED_AERO_OMIT_META_INVALID;
+            }
+        } else if (omitted) {
+            *omitted |= FEED_AERO_OMIT_META_INVALID;
+        }
+    }
+    int have_meta = have_sub;
 
     /* Strip leading dot from reg to match JAERO JSONdump convention. */
     const char *reg = msg->reg;
@@ -345,66 +397,124 @@ void feed_aero_message(const aero_message_t *msg) {
 
     /* JSONdump-compatible object; arinc622 is passed through as libacars
      * produced it (Acarshub already consumes that shape from dumpvdl2). */
-    const char *arinc = msg->arinc622_json;
-    int len;
-retry_without_arinc:
-    len = snprintf(buf, sizeof(buf),
-        "{"
-            /* app.name MUST be "JAERO" — Acarshub's parser keys on it. */
-            "\"app\":{\"name\":\"JAERO\",\"ver\":\"inmarsat-sniffer VFO%02d\"},"
-            "\"isu\":{"
-                "\"acars\":{"
-                    "\"mode\":\"%c\","
-                    "\"ack\":\"%c\","
-                    "\"blk_id\":\"%c\","
-                    "\"label\":\"%.2s\","
-                    "\"reg\":\"%s\""
-                    "%s%s%s"       /* optional flight */
-                    ",\"msg_text\":\"%s\""
-                    "%s%s"         /* optional ",\"arinc622\":{...}" */
+    static const struct { int tree, meta; } variants[] = {
+        {1, 1}, {1, 0}, {0, 1}, {0, 0}
+    };
+    int len = -1;
+    for (size_t v = 0; v < sizeof(variants) / sizeof(variants[0]); v++) {
+        if (variants[v].tree && !msg->arinc622_json) continue;
+        if (variants[v].meta && !have_meta) continue;
+        const char *arinc = variants[v].tree ? msg->arinc622_json : NULL;
+        int sub = variants[v].meta && have_sub;
+        int mfi = variants[v].meta && have_mfi;
+        len = snprintf(buf, cap,
+            "{"
+                /* app.name MUST be "JAERO" — Acarshub's parser keys on it. */
+                "\"app\":{\"name\":\"JAERO\",\"ver\":\"inmarsat-sniffer VFO%02d\"},"
+                "\"isu\":{"
+                    "\"acars\":{"
+                        "\"mode\":\"%c\","
+                        "\"ack\":\"%c\","
+                        "\"blk_id\":\"%c\","
+                        "\"label\":\"%.2s\","
+                        "\"reg\":\"%s\""
+                        "%s%s%s"       /* optional flight */
+                        ",\"msg_text\":\"%s\""
+                        "%s%s%s"       /* optional sublabel */
+                        "%s%s%s"       /* optional mfi */
+                        "%s%s"         /* optional ",\"arinc622\":{...}" */
+                    "},"
+                    "\"refno\":\"%02X\","
+                    "\"qno\":\"%02X\","
+                    "\"src\":{\"addr\":\"%s\",\"type\":\"%s\"},"
+                    "\"dst\":{\"addr\":\"%s\",\"type\":\"%s\"}"
                 "},"
-                "\"refno\":\"%02X\","
-                "\"qno\":\"%02X\","
-                "\"src\":{\"addr\":\"%s\",\"type\":\"%s\"},"
-                "\"dst\":{\"addr\":\"%s\",\"type\":\"%s\"}"
-            "},"
-            "\"t\":{\"sec\":%ld,\"usec\":%ld}"
-            "%s%s%s"               /* optional station */
-        "}",
-        msg->channel_id,
-        msg->mode ? msg->mode : ' ',
-        msg->ack  ? msg->ack  : ' ',
-        msg->block_id ? msg->block_id : ' ',
-        msg->label,
-        reg ? reg : "",
-        (msg->flight[0] ? ",\"flight\":\"" : ""),
-        (msg->flight[0] ? msg->flight      : ""),
-        (msg->flight[0] ? "\""             : ""),
-        escaped,
-        (arinc ? ",\"arinc622\":" : ""),
-        (arinc ? arinc            : ""),
-        msg->refno, msg->qno,
-        src_addr, src_type,
-        dst_addr, dst_type,
-        sec, usec,
-        (sid[0] ? ",\"station\":\""     : ""),
-        (sid[0] ? sid                    : ""),
-        (sid[0] ? "\""                   : ""));
+                "\"t\":{\"sec\":%ld,\"usec\":%ld}"
+                "%s%s%s"               /* optional station */
+            "}",
+            msg->channel_id,
+            msg->mode ? msg->mode : ' ',
+            msg->ack  ? msg->ack  : ' ',
+            msg->block_id ? msg->block_id : ' ',
+            msg->label,
+            reg ? reg : "",
+            (msg->flight[0] ? ",\"flight\":\"" : ""),
+            (msg->flight[0] ? msg->flight      : ""),
+            (msg->flight[0] ? "\""             : ""),
+            escaped,
+            (sub ? ",\"sublabel\":\"" : ""),
+            (sub ? sub_esc            : ""),
+            (sub ? "\""               : ""),
+            (mfi ? ",\"mfi\":\""      : ""),
+            (mfi ? mfi_esc            : ""),
+            (mfi ? "\""               : ""),
+            (arinc ? ",\"arinc622\":" : ""),
+            (arinc ? arinc            : ""),
+            msg->refno, msg->qno,
+            src_addr, src_type,
+            dst_addr, dst_type,
+            sec, usec,
+            (sid[0] ? ",\"station\":\""     : ""),
+            (sid[0] ? sid                    : ""),
+            (sid[0] ? "\""                   : ""));
+        if (first_len && *first_len < 0) *first_len = len;
+        if (len > 0 && (size_t)len < cap) {
+            if (omitted) {
+                if (msg->arinc622_json && !arinc)
+                    *omitted |= FEED_AERO_OMIT_TREE;
+                if (have_meta && !variants[v].meta)
+                    *omitted |= FEED_AERO_OMIT_META_SIZE;
+            }
+            return len;
+        }
+    }
+    if (omitted) {
+        if (msg->arinc622_json) *omitted |= FEED_AERO_OMIT_TREE;
+        if (have_meta) *omitted |= FEED_AERO_OMIT_META_SIZE;
+    }
+    return -1;
+}
 
-    if (len >= (int)sizeof(buf) && arinc) {
+void feed_aero_message(const aero_message_t *msg) {
+    if (!initialized) return;
+    if (!feed_enabled && udp_count == 0) return;
+
+    char buf[8192];
+
+    /* Split timestamp into sec / usec for JAERO JSONdump schema */
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    long sec  = (long)ts.tv_sec;
+    long usec = ts.tv_nsec / 1000;
+
+    extern char *station_id;
+
+    char aes_hex[8];
+    snprintf(aes_hex, sizeof(aes_hex), "%06X", msg->aes_id & 0xFFFFFFu);
+
+    unsigned omitted = 0;
+    int first_len = -1;
+    int len = feed_format_aero_json(msg, station_id, sec, usec,
+                                    buf, sizeof(buf), &omitted, &first_len);
+
+    /* Nothing is left out silently: every omission is reported. */
+    if (omitted & FEED_AERO_OMIT_META_INVALID)
+        fprintf(stderr, "feed: AES %s label %.2s sublabel/mfi not "
+                "representable as JSON; omitted\n", aes_hex, msg->label);
+    if (len > 0 && (omitted & FEED_AERO_OMIT_TREE))
         /* The libacars tree repeats the message text, so a long
          * reassembled message can overflow the buffer. Send the message
          * without the decoded tree rather than dropping it entirely. */
         fprintf(stderr, "feed: AES %s label %.2s JSON is %d bytes; "
-                "sending without arinc622\n", aes_hex, msg->label, len);
-        arinc = NULL;
-        goto retry_without_arinc;
-    }
-    if (len > 0 && len < (int)sizeof(buf))
+                "sending without arinc622\n", aes_hex, msg->label, first_len);
+    if (len > 0 && (omitted & FEED_AERO_OMIT_META_SIZE))
+        fprintf(stderr, "feed: AES %s label %.2s JSON is %d bytes; "
+                "sending without sublabel/mfi\n", aes_hex, msg->label, first_len);
+    if (len > 0)
         send_json(buf, len);
     else
         fprintf(stderr, "feed: AES %s label %.2s JSON is %d bytes; "
-                "message not sent\n", aes_hex, msg->label, len);
+                "message not sent\n", aes_hex, msg->label, first_len);
 
     /* JAERO text format 3 output */
     if (jaero_format_enabled) {

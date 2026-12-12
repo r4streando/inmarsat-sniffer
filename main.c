@@ -921,6 +921,8 @@ static void jaero_acars_data_cb(const uint8_t *data, int len,
                     strncpy(outmsg.reg, amsg->reg, sizeof(outmsg.reg) - 1);
                     strncpy(outmsg.flight, amsg->flight_id, sizeof(outmsg.flight) - 1);
                     strncpy(outmsg.label, amsg->label, sizeof(outmsg.label) - 1);
+                    aero_message_set_acars_meta(&outmsg, amsg->sublabel, amsg->mfi,
+                        amsg->reasm_status == LA_REASM_COMPLETE);
                     if (amsg->txt) {
                         int tl = (int)strlen(amsg->txt);
                         if (tl > (int)sizeof(outmsg.text) - 1)
