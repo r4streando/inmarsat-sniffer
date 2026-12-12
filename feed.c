@@ -346,7 +346,9 @@ void feed_aero_message(const aero_message_t *msg) {
     /* JSONdump-compatible object; arinc622 is passed through as libacars
      * produced it (Acarshub already consumes that shape from dumpvdl2). */
     const char *arinc = msg->arinc622_json;
-    int len = snprintf(buf, sizeof(buf),
+    int len;
+retry_without_arinc:
+    len = snprintf(buf, sizeof(buf),
         "{"
             /* app.name MUST be "JAERO" — Acarshub's parser keys on it. */
             "\"app\":{\"name\":\"JAERO\",\"ver\":\"inmarsat-sniffer VFO%02d\"},"
@@ -389,8 +391,20 @@ void feed_aero_message(const aero_message_t *msg) {
         (sid[0] ? sid                    : ""),
         (sid[0] ? "\""                   : ""));
 
+    if (len >= (int)sizeof(buf) && arinc) {
+        /* The libacars tree repeats the message text, so a long
+         * reassembled message can overflow the buffer. Send the message
+         * without the decoded tree rather than dropping it entirely. */
+        fprintf(stderr, "feed: AES %s label %.2s JSON is %d bytes; "
+                "sending without arinc622\n", aes_hex, msg->label, len);
+        arinc = NULL;
+        goto retry_without_arinc;
+    }
     if (len > 0 && len < (int)sizeof(buf))
         send_json(buf, len);
+    else
+        fprintf(stderr, "feed: AES %s label %.2s JSON is %d bytes; "
+                "message not sent\n", aes_hex, msg->label, len);
 
     /* JAERO text format 3 output */
     if (jaero_format_enabled) {

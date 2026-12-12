@@ -22,6 +22,7 @@
 extern sig_atomic_t running;
 extern pid_t self_pid;
 extern double samp_rate;
+extern int samp_rate_explicit;
 extern double center_freq;
 extern double soapy_gain_val;
 extern int bias_tee;
@@ -128,7 +129,8 @@ SoapySDRDevice *soapy_setup(int id, const char *args) {
     }
 
     /* Query max sample rate if user didn't specify one */
-    if (samp_rate == 0 || samp_rate == 2400000) {
+    /* An explicit -r (even 2400000) is honoured as given. */
+    if (!samp_rate_explicit && (samp_rate == 0 || samp_rate == 2400000)) {
         size_t num_ranges = 0;
         SoapySDRRange *ranges = SoapySDRDevice_getSampleRateRange(
             device, SOAPY_SDR_RX, 0, &num_ranges);
