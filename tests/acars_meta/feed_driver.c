@@ -16,6 +16,8 @@
  *   == <name>
  *   JSON <record>            (or "JSON (none)")
  *   JAERO <legacy text>      (\n, \t, \\ escaped)
+ *   POS <src> lat= lon= alt= | POS none | POS adsc (...)   (libacars fixtures)
+ *   FPN learned=<n>          (H1 FPN messages, as main.c harvests them)
  *
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
@@ -40,7 +42,11 @@
 #include <libacars/vstring.h>
 #include <libacars/version.h>
 
+#include <dlfcn.h>
+
 #include "feed.h"
+#include "acars_position.h"
+#include "learned_waypoints.h"
 #include "fixtures.h"
 
 /* Globals feed.c expects from main.c / options.c */
@@ -191,6 +197,40 @@ static void populate(aero_message_t *out, la_acars_msg *amsg, const fx_acars_t *
     }
 }
 
+/* Position extraction in the same order as jaero_acars_data_cb(), with the
+ * production helpers, on the same amsg->txt. One deliberate gap: the ADS-C
+ * step (extract_adsc_position) is a static function inside main.c and is
+ * not reachable from a test without refactoring main.c, so a message with
+ * an ADS-C node is reported as such and its text helpers are not run
+ * (main.c only falls back to them when ADS-C yields no position). The
+ * ADS-C values themselves are checked in the embedded libacars tree. */
+static void print_position(la_proto_node *tree, la_acars_msg *amsg) {
+    if (la_proto_tree_find_adsc(tree)) {
+        printf("POS adsc (extract_adsc_position is static in main.c; not executed)\n");
+        return;
+    }
+    double lat = 0, lon = 0;
+    int alt_ft = -99999;
+    const char *src = "none";
+    if (acars_extract_text_position(amsg->label, amsg->txt, &lat, &lon))
+        src = "text";
+    else if (acars_extract_waypoint_position(amsg->label, amsg->txt, &lat, &lon))
+        src = "waypoint";
+    if (amsg->txt) {
+        int text_alt = 0;
+        if (acars_extract_text_altitude(amsg->txt, &text_alt))
+            alt_ft = text_alt;
+    }
+    if (strcmp(src, "none"))
+        printf("POS %s lat=%.6f lon=%.6f alt=%d\n", src, lat, lon,
+               alt_ft == -99999 ? -1 : alt_ft);
+    else
+        printf("POS none\n");
+    if (amsg->txt && amsg->label[0] == 'H' && amsg->label[1] == '1' &&
+        strncmp(amsg->txt, "FPN", 3) == 0)
+        printf("FPN learned=%d\n", learned_wp_parse_fpn(amsg->txt));
+}
+
 static void run_acars_fixtures(void) {
     la_reasm_ctx *ctx = la_reasm_ctx_new();
     for (size_t i = 0; i < FX_ACARS_COUNT; i++) {
@@ -227,6 +267,7 @@ static void run_acars_fixtures(void) {
                 out.arinc622_json = arinc_vs->str;
         }
         emit(fx->name, &out);
+        print_position(tree, amsg);
         if (arinc_vs) la_vstring_destroy(arinc_vs, true);
         la_proto_tree_destroy(tree);
     }
@@ -357,7 +398,13 @@ static void run_escaping(void) {
 }
 
 int main(void) {
-    fprintf(stderr, "# libacars %s\n", LA_VERSION);
+    /* Both come from the shared object actually loaded at run time:
+     * LA_VERSION is a data symbol exported by libacars (version.h declares
+     * it extern), and dladdr() names the file that provides the parser. */
+    Dl_info di;
+    fprintf(stderr, "# libacars runtime LA_VERSION %s\n", LA_VERSION);
+    if (dladdr((void *)la_acars_parse_and_reassemble, &di) && di.dli_fname)
+        fprintf(stderr, "# libacars loaded from %s\n", di.dli_fname);
     json_sock = bind_loopback(&udp_ports[0]);
     jaero_sock = bind_loopback(&jaero_format_port);
     feed_init();

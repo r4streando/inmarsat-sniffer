@@ -40,7 +40,9 @@ trap 'rm -rf "$TMP"' EXIT
 # Base tree for the golden diff, straight from git (no checkout needed).
 mkdir "$TMP/base"
 git -C "$ROOT" archive "$BASE_REF" feed.c feed.h aero_decode.h stdc_decode.h \
-    blocking_queue.h fair_lock.h | tar -x -C "$TMP/base"
+    blocking_queue.h fair_lock.h acars_position.c acars_position.h \
+    waypoint_db.c waypoint_db.h learned_waypoints.c learned_waypoints.h \
+    | tar -x -C "$TMP/base"
 
 cat > "$TMP/bq.c" <<'EOF'
 #define C_FEK_BLOCKING_QUEUE_IMPLEMENTATION
@@ -62,20 +64,41 @@ build() {  # build OUT TREE EXTRA_DEFS LINK_EXTRA SOURCES...
 echo "base: $BASE_REF  head: $(git -C "$ROOT" rev-parse --short HEAD)$(git -C "$ROOT" diff --quiet HEAD -- . || echo ' (+ working tree changes)')"
 
 build "$TMP/unit"        "$ROOT"     ""            ""      "$HERE/unit.c"
-build "$TMP/driver_new"  "$ROOT"     "-DHAVE_META" "$WRAP" "$HERE/feed_driver.c"
-build "$TMP/driver_base" "$TMP/base" ""            "$WRAP" "$HERE/feed_driver.c"
+POS_SRC="acars_position.c waypoint_db.c learned_waypoints.c"
+build "$TMP/driver_new"  "$ROOT"     "-DHAVE_META" "$WRAP -ldl" "$HERE/feed_driver.c" \
+    $(for f in $POS_SRC; do echo "$ROOT/$f"; done)
+build "$TMP/driver_base" "$TMP/base" ""            "$WRAP -ldl" "$HERE/feed_driver.c" \
+    $(for f in $POS_SRC; do echo "$TMP/base/$f"; done)
 
-# libacars itself trips UBSan (signed overflow in its string hash) when it
-# is built with -fsanitize=undefined; that is not this code.
-printf 'signed-integer-overflow:hash.c\n' > "$TMP/ubsan.supp"
-export ASAN_OPTIONS=detect_leaks=1:halt_on_error=1
+# Provenance of the libacars actually linked and loaded.
+for d in driver_new driver_base; do
+    lib=$(ldd "$TMP/$d" | awk '/libacars-2/ {print $3}')
+    real=$(readlink -f "$lib")
+    inst=
+    nm -D "$real" 2>/dev/null | grep -q '__asan_' && inst="$inst asan"
+    nm -D "$real" 2>/dev/null | grep -q '__ubsan_' && inst="$inst ubsan"
+    echo "$d: libacars $lib -> $real"
+    echo "    sha256 $(sha256sum "$real" | cut -d' ' -f1)  instrumentation:${inst:- none}"
+done
+
+# libacars itself trips UBSan (signed overflow in its string hash,
+# la_hash_string in hash.c) when it is built with -fsanitize=undefined;
+# that is not this code. The suppression matches that one function.
+printf 'signed-integer-overflow:la_hash_string\n' > "$TMP/ubsan.supp"
+# detect_stack_use_after_return=0: with an ASan-instrumented libacars, the
+# asn1c stack-depth check (ASN__STACK_OVERFLOW_CHECK, which compares stack
+# addresses) misfires on ASan's fake stack frames and every CPDLC decode
+# fails with "err":true, including libacars' own examples. That is a
+# libacars/asn1c + ASan interaction, not a decode result to test.
+export ASAN_OPTIONS=detect_leaks=1:halt_on_error=1:detect_stack_use_after_return=0
 export UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1:suppressions=$TMP/ubsan.supp
 
 rc=0
 "$TMP/unit" || rc=1
 "$TMP/driver_new"  > "$TMP/new.txt"  2> "$TMP/new.err"  || { echo "driver_new failed"; cat "$TMP/new.err"; rc=1; }
 "$TMP/driver_base" > "$TMP/base.txt" 2> "$TMP/base.err" || { echo "driver_base failed"; cat "$TMP/base.err"; rc=1; }
-sed -n 's/^# //p' "$TMP/new.err"
+sed -n 's/^# /driver_new: /p' "$TMP/new.err"
+sed -n 's/^# /driver_base: /p' "$TMP/base.err"
 python3 "$HERE/check_output.py" "$TMP/new.txt" "$TMP/base.txt" || rc=1
 
 if grep -E "runtime error|AddressSanitizer|LeakSanitizer" "$TMP"/*.err >/dev/null 2>&1; then

@@ -22,6 +22,13 @@ EXPECT = {
     "dl_sublabel": ("M1", NO, False),
     "dl_sublabel_mfi": ("M1", "B6", False),
     "ul_arinc622_cpdlc": ("MD", "AA", True),
+    "ul_cpdlc_valid": ("MD", "AA", True),
+    "dl_adsc_valid": (NO, NO, True),
+    "dl_pos_format1": ("M1", NO, False),
+    "ul_mdpos": ("MD", NO, False),
+    "ul_fpn_harvest": ("MD", NO, False),
+    "dl_pos_waypoint": ("M1", NO, False),
+    "dl_lbl44_format2": (NO, NO, False),
     "ul_no_prefix": (NO, NO, False),
     "ul_non_h1_prefix": (NO, NO, False),
     "dl_non_h1_prefix": (NO, NO, False),
@@ -73,6 +80,19 @@ EXPECT_TEXT = {
     "mb_ul_fragB_final": "UPLINK PART1 UPLINK PART2",
 }
 
+# Position extraction through the production helpers (same lines in both
+# builds is checked for every fixture; these pin the values).
+EXPECT_POS = {
+    "dl_pos_format1": "POS text lat=18.250000 lon=-66.300000 alt=28900",
+    "ul_mdpos": "POS text lat=18.250000 lon=-66.300000 alt=28900",
+    "ul_fpn_harvest": "POS none",
+    "dl_pos_waypoint": "POS waypoint lat=19.000000 lon=-65.000000 alt=35000",
+    "dl_lbl44_format2": "POS text lat=33.868333 lon=-84.205000 alt=-1",
+    "dl_adsc_valid": "POS adsc (extract_adsc_position is static in main.c; not executed)",
+    "ul_no_prefix": "POS none",
+}
+EXPECT_FPN = {"ul_fpn_harvest": "FPN learned=2"}
+
 STR = r'"(?:[^"\\]|\\.)*"'
 META_RE = re.compile(r'("msg_text":' + STR + r')(,"sublabel":' + STR + r')?(,"mfi":' + STR + r')?')
 
@@ -91,6 +111,10 @@ def parse(path):
                 blocks[cur]["json"] = line[5:]
             elif line.startswith("JAERO "):
                 blocks[cur]["jaero"] = line[6:]
+            elif line.startswith("POS "):
+                blocks[cur]["pos"] = line
+            elif line.startswith("FPN "):
+                blocks[cur]["fpn"] = line
             elif line.startswith("FIXTURE-ERROR"):
                 blocks[cur]["error"] = line
     return order, blocks
@@ -128,6 +152,17 @@ def main():
             check(strip_meta(rawj) == b.get("json"),
                   f"{name}: record differs from base beyond sublabel/mfi")
         check(n.get("jaero") == b.get("jaero"), f"{name}: legacy JAERO output differs")
+        check(n.get("pos") == b.get("pos") and n.get("fpn") == b.get("fpn"),
+              f"{name}: position/FPN result differs from base: {n.get('pos')!r} vs {b.get('pos')!r}")
+        if name in EXPECT_POS:
+            check(n.get("pos") == EXPECT_POS[name], f"{name}: {n.get('pos')!r}")
+        if name in EXPECT_FPN:
+            check(n.get("fpn") == EXPECT_FPN[name], f"{name}: {n.get('fpn')!r}")
+        # Where the emit path ran, the legacy datagram must really arrive
+        # (a missing datagram on both sides must not pass as "identical").
+        if exp != NOT_EMITTED:
+            jaero = n.get("jaero", "")
+            check(jaero not in ("", "(none)"), f"{name}: legacy JAERO datagram missing")
         # 2. expectations
         if exp == NOT_EMITTED:
             check(rawj.startswith("(not emitted"), f"{name}: expected not emitted")
@@ -140,11 +175,16 @@ def main():
         except Exception as e:  # noqa: BLE001
             check(False, f"{name}: invalid JSON: {e}")
             continue
-        check(len(rawj) <= 8191, f"{name}: record longer than the buffer")
+        check(len(rawj.encode("utf-8")) <= 8191, f"{name}: record longer than the buffer (bytes)")
         acars = obj["isu"]["acars"]
         sub, mfi, tree = exp
-        check(acars.get("sublabel") == sub, f"{name}: sublabel {acars.get('sublabel')!r} want {sub!r}")
-        check(acars.get("mfi") == mfi, f"{name}: mfi {acars.get('mfi')!r} want {mfi!r}")
+        for key, want in (("sublabel", sub), ("mfi", mfi)):
+            if want is NO:
+                check(key not in acars, f"{name}: {key} must be absent, got {acars.get(key, '<absent>')!r}")
+            else:
+                got = acars.get(key, "<absent>")
+                check(isinstance(got, str) and len(got) == 2 and got == want,
+                      f"{name}: {key} {got!r} want {want!r} (2-char string)")
         check(("mfi" not in acars) or ("sublabel" in acars), f"{name}: mfi without sublabel")
         if tree is not None:
             check(("arinc622" in acars) == tree, f"{name}: arinc622 present={'arinc622' in acars} want {tree}")
@@ -156,6 +196,24 @@ def main():
             check(acars.get("msg_text") == EXPECT_TEXT[name],
                   f"{name}: msg_text {acars.get('msg_text')!r}")
         check(obj["app"]["name"] == "JAERO", f"{name}: app.name")
+        if name in ("ul_cpdlc_valid", "dl_adsc_valid"):
+            inner = acars.get("arinc622", {}).get("acars", {})
+            app = inner.get("arinc622", {})
+            check(inner.get("err") is False and inner.get("crc_ok") is True, f"{name}: ACARS node")
+            check(app.get("crc_ok") is True, f"{name}: ARINC-622 application CRC")
+            if name == "ul_cpdlc_valid":
+                cp = app.get("cpdlc", {})
+                el = cp.get("atc_uplink_msg", {}).get("atc_uplink_msg_element_id", {})
+                check(cp.get("err") is False and el.get("choice") == "uM0NULL",
+                      f"{name}: CPDLC decode {cp!r}")
+                check(inner.get("sublabel") == "MD" and inner.get("mfi") == "AA",
+                      f"{name}: nested tree keeps its own sublabel/mfi")
+            else:
+                ad = app.get("adsc", {})
+                br = (ad.get("tags") or [{}])[0].get("basic_report", {})
+                check(ad.get("err") is False and abs(br.get("lat", 0) - 18.4655) < 2e-4
+                      and abs(br.get("lon", 0) + 66.1057) < 2e-4 and br.get("alt") == 35000,
+                      f"{name}: ADS-C basic report {br!r}")
 
     for f in fails:
         print("FAIL", f)

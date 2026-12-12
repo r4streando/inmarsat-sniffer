@@ -46,8 +46,16 @@ static void test_helper(void) {
     CHECK(!m.sublabel[0] && !m.mfi[0], "MFI without sublabel is dropped");
     aero_message_set_acars_meta(&m, NULL, NULL, 0);
     CHECK(!m.sublabel[0] && !m.mfi[0], "NULL inputs");
-    aero_message_set_acars_meta(&m, "ABCDEF", "GHIJ", 0);
-    CHECK(!strcmp(m.sublabel, "AB") && !strcmp(m.mfi, "GH"), "bounded to 2 chars");
+    /* Contract: exactly two characters (libacars char[3]); anything else
+     * is malformed and treated as absent, never shortened. */
+    aero_message_set_acars_meta(&m, "ABC", "GH", 0);
+    CHECK(!m.sublabel[0] && !m.mfi[0], "3-char sublabel rejected, not truncated");
+    aero_message_set_acars_meta(&m, "A", "GH", 0);
+    CHECK(!m.sublabel[0] && !m.mfi[0], "1-char sublabel rejected");
+    aero_message_set_acars_meta(&m, "MD", "GHI", 0);
+    CHECK(!strcmp(m.sublabel, "MD") && !m.mfi[0], "3-char MFI rejected, sublabel kept");
+    aero_message_set_acars_meta(&m, "MD", "G", 0);
+    CHECK(!strcmp(m.sublabel, "MD") && !m.mfi[0], "1-char MFI rejected, sublabel kept");
     aero_message_set_acars_meta(&m, "M1", "", 0);
     CHECK(!strcmp(m.sublabel, "M1") && !m.mfi[0], "sublabel only");
 }
