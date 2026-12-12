@@ -1,0 +1,17 @@
+acars_bearer 3
+down-single                  -            skipped          ONEBLOCK
+up-single                    -            skipped          ONEBLOCK
+down-0s                      in progress  complete         PART1-PART2
+down-660s                    in progress  complete         PART1-PART2
+down-660s+1us                in progress  complete         PART1-PART2
+down-900s                    in progress  complete         PART1-PART2
+down-1260s                   in progress  complete         PART1-PART2
+down-1260s+1us               in progress  out of sequence  PART2
+down-1500s                   in progress  out of sequence  PART2
+up-0s                        in progress  complete         PART1-PART2
+up-90s                       in progress  complete         PART1-PART2
+up-90s+1us                   in progress  complete         PART1-PART2
+up-200s                      in progress  complete         PART1-PART2
+up-280s                      in progress  complete         PART1-PART2
+up-280s+1us                  in progress  skipped          PART2
+up-600s                      in progress  skipped          PART2
