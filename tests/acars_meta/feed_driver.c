@@ -1,0 +1,371 @@
+/*
+ * Offline driver for the AERO JSONdump feed (feed.c).
+ *
+ * Builds against either the current tree or a base commit (-DHAVE_META
+ * only for trees that have aero_message_set_acars_meta), so the runner can
+ * diff the two outputs byte for byte. Records go through the real
+ * feed_aero_message() path: JSONdump over UDP and legacy JAERO text
+ * format over UDP, both received on loopback. Clocks are pinned with
+ * -Wl,--wrap=clock_gettime,--wrap=time.
+ *
+ * libacars fixtures are parsed with the same call, direction mapping,
+ * emit gate and aero_message_t population as jaero_acars_data_cb() in
+ * main.c (kept in sync by hand; see populate()).
+ *
+ * Output: one block per fixture
+ *   == <name>
+ *   JSON <record>            (or "JSON (none)")
+ *   JAERO <legacy text>      (\n, \t, \\ escaped)
+ *
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ */
+#define _GNU_SOURCE
+#include <arpa/inet.h>
+#include <math.h>
+#include <netinet/in.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <time.h>
+#include <unistd.h>
+
+#include <libacars/libacars.h>
+#include <libacars/acars.h>
+#include <libacars/arinc.h>
+#include <libacars/adsc.h>
+#include <libacars/cpdlc.h>
+#include <libacars/reassembly.h>
+#include <libacars/vstring.h>
+#include <libacars/version.h>
+
+#include "feed.h"
+#include "fixtures.h"
+
+/* Globals feed.c expects from main.c / options.c */
+int feed_enabled = 0;
+int jaero_format_enabled = 1;
+char *jaero_format_host = "127.0.0.1";
+int jaero_format_port = 0;
+char *satellite_name = "TEST";
+char *station_id = "TEST-STATION";
+char *udp_hosts[4] = {"127.0.0.1"};
+int udp_ports[4];
+int udp_count = 1;
+
+/* Pinned clocks: 2026-01-02T03:04:05.678901Z */
+#define FIXED_SEC 1767323045L
+int __real_clock_gettime(clockid_t, struct timespec *);
+int __wrap_clock_gettime(clockid_t c, struct timespec *ts) {
+    (void)c;
+    ts->tv_sec = FIXED_SEC;
+    ts->tv_nsec = 678901000L;
+    return 0;
+}
+time_t __wrap_time(time_t *t) {
+    if (t) *t = FIXED_SEC;
+    return FIXED_SEC;
+}
+
+static int json_sock, jaero_sock;
+
+static int bind_loopback(int *port) {
+    int s = socket(AF_INET, SOCK_DGRAM, 0);
+    struct sockaddr_in a = {0};
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (s < 0 || bind(s, (struct sockaddr *)&a, sizeof(a)) != 0) {
+        perror("bind");
+        exit(2);
+    }
+    socklen_t l = sizeof(a);
+    getsockname(s, (struct sockaddr *)&a, &l);
+    *port = ntohs(a.sin_port);
+    int rcv = 1 << 20;
+    setsockopt(s, SOL_SOCKET, SO_RCVBUF, &rcv, sizeof(rcv));
+    struct timeval tv = {0, 300000};
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    return s;
+}
+
+static int recv_one(int s, char *buf, int cap) {
+    ssize_t n = recv(s, buf, (size_t)cap - 1, 0);
+    if (n < 0) return -1;
+    buf[n] = '\0';
+    return (int)n;
+}
+
+static void print_escaped(const char *s, int n) {
+    for (int i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c == '\n') fputs("\\n", stdout);
+        else if (c == '\t') fputs("\\t", stdout);
+        else if (c == '\\') fputs("\\\\", stdout);
+        else if (c < 0x20 || c >= 0x7f) printf("\\x%02x", c);
+        else putchar(c);
+    }
+}
+
+/* Send one record through feed_aero_message and print what arrived. */
+static int emit(const char *name, const aero_message_t *m) {
+    static char buf[70000];
+    printf("== %s\n", name);
+    feed_aero_message(m);
+    int n = recv_one(json_sock, buf, sizeof(buf));
+    if (n < 0) printf("JSON (none)\n");
+    else printf("JSON %s\n", buf);
+    int len = n;
+    n = recv_one(jaero_sock, buf, sizeof(buf));
+    printf("JAERO ");
+    if (n < 0) printf("(none)");
+    else print_escaped(buf, n);
+    putchar('\n');
+    fflush(stdout);
+    return len;
+}
+
+static void base_msg(aero_message_t *m) {
+    memset(m, 0, sizeof(*m));
+    m->channel_id = 3;
+    m->aes_id = 0xA1B2C3;
+    m->ges_id = 0x90;
+    m->qno = 0x0F;
+    m->refno = 0x2A;
+    m->downlink = 0;
+    m->lat = NAN;
+    m->lon = NAN;
+    m->alt_ft = -1;
+    m->mode = '2';
+    m->ack = '!';
+    m->block_id = 'A';
+    strcpy(m->reg, ".N123AB");
+    strcpy(m->label, "H1");
+}
+
+static void set_text(aero_message_t *m, const char *t) {
+    size_t n = strlen(t);
+    if (n > sizeof(m->text) - 1) n = sizeof(m->text) - 1;
+    memcpy(m->text, t, n);
+    m->text[n] = '\0';
+    m->text_len = (int)n;
+}
+
+static void set_meta(aero_message_t *m, const char *sub, const char *mfi) {
+#ifdef HAVE_META
+    aero_message_set_acars_meta(m, sub, mfi, 0);
+#else
+    (void)m; (void)sub; (void)mfi;
+#endif
+}
+
+/* Same population as jaero_acars_data_cb() in main.c. */
+static void populate(aero_message_t *out, la_acars_msg *amsg, const fx_acars_t *fx) {
+    memset(out, 0, sizeof(*out));
+    out->channel_id = 3;
+    out->aes_id = 0xA1B2C3;
+    out->ges_id = 0x90;
+    out->qno = 0x0F;
+    out->refno = 0x2A;
+    out->downlink = fx->downlink;
+    out->lat = NAN;
+    out->lon = NAN;
+    out->alt_ft = -1;
+    out->has_position = 0;
+    out->mode = amsg->mode;
+    out->block_id = amsg->block_id;
+    out->ack = amsg->ack;
+    strncpy(out->reg, amsg->reg, sizeof(out->reg) - 1);
+    strncpy(out->flight, amsg->flight_id, sizeof(out->flight) - 1);
+    strncpy(out->label, amsg->label, sizeof(out->label) - 1);
+#ifdef HAVE_META
+    aero_message_set_acars_meta(out, amsg->sublabel, amsg->mfi,
+        amsg->reasm_status == LA_REASM_COMPLETE);
+#endif
+    if (amsg->txt) {
+        int tl = (int)strlen(amsg->txt);
+        if (tl > (int)sizeof(out->text) - 1)
+            tl = sizeof(out->text) - 1;
+        memcpy(out->text, amsg->txt, tl);
+        out->text_len = tl;
+    }
+}
+
+static void run_acars_fixtures(void) {
+    la_reasm_ctx *ctx = la_reasm_ctx_new();
+    for (size_t i = 0; i < FX_ACARS_COUNT; i++) {
+        const fx_acars_t *fx = &FX_ACARS[i];
+        uint8_t frame[512];
+        int n = fx_frame(frame, sizeof(frame), '2', fx->reg7, 0x15, fx->label,
+                         fx->blk, fx->text, fx->final);
+        struct timeval tv = { FIXED_SEC + (long)i, 0 };
+        la_proto_node *tree = la_acars_parse_and_reassemble(frame, n,
+            fx->downlink ? LA_MSG_DIR_AIR2GND : LA_MSG_DIR_GND2AIR, ctx, tv);
+        la_proto_node *an = tree ? la_proto_tree_find_acars(tree) : NULL;
+        la_acars_msg *amsg = an ? (la_acars_msg *)an->data : NULL;
+        if (!amsg || !amsg->crc_ok) {
+            printf("== %s\nFIXTURE-ERROR crc/parse\n", fx->name);
+            la_proto_tree_destroy(tree);
+            continue;
+        }
+        if (amsg->reasm_status == LA_REASM_IN_PROGRESS || amsg->err) {
+            /* main.c emits nothing for these */
+            printf("== %s\nJSON (not emitted: %s)\nJAERO (none)\n", fx->name,
+                   la_reasm_status_name_get(amsg->reasm_status));
+            la_proto_tree_destroy(tree);
+            continue;
+        }
+        aero_message_t out;
+        populate(&out, amsg, fx);
+        la_vstring *arinc_vs = NULL;
+        if (la_proto_tree_find_protocol(tree, &la_DEF_arinc_message) ||
+            la_proto_tree_find_adsc(tree) ||
+            la_proto_tree_find_cpdlc(tree)) {
+            arinc_vs = la_vstring_new();
+            la_proto_tree_format_json(arinc_vs, tree);
+            if (arinc_vs->str && arinc_vs->str[0])
+                out.arinc622_json = arinc_vs->str;
+        }
+        emit(fx->name, &out);
+        if (arinc_vs) la_vstring_destroy(arinc_vs, true);
+        la_proto_tree_destroy(tree);
+    }
+    la_reasm_ctx_destroy(ctx);
+}
+
+/* Record length for m (meta cleared), measured through the real path. */
+static int probe_len(aero_message_t m) {
+    static char buf[70000];
+    set_meta(&m, "", "");
+    feed_aero_message(&m);
+    int n = recv_one(json_sock, buf, sizeof(buf));
+    recv_one(jaero_sock, buf, sizeof(buf));
+    return n;
+}
+
+static char *tree_with_pad(size_t pad) {
+    char *t = malloc(pad + 16);
+    memcpy(t, "{\"pad\":\"", 8);
+    memset(t + 8, 'x', pad);
+    memcpy(t + 8 + pad, "\"}", 3);
+    return t;
+}
+
+/* Serialization boundaries around the 8192-byte record buffer.
+ * Targets are the length of the record WITHOUT the new keys (i.e. the
+ * pre-change record); the same input is used for both builds. */
+static void run_boundaries(void) {
+    static const int tree_targets[] = { 8163, 8164, 8165, 8190, 8191, 8192, 8193, 9500 };
+    aero_message_t m;
+    base_msg(&m);
+    set_text(&m, "BOUNDARY TREE TEXT");
+    set_meta(&m, "MD", "A6");
+    for (size_t i = 0; i < sizeof(tree_targets) / sizeof(tree_targets[0]); i++) {
+        size_t p0 = 100;
+        char *t0 = tree_with_pad(p0);
+        m.arinc622_json = t0;
+        int l0 = probe_len(m);
+        free(t0);
+        char *t = tree_with_pad(p0 + (size_t)(tree_targets[i] - l0));
+        m.arinc622_json = t;
+        char name[64];
+        snprintf(name, sizeof(name), "boundary_tree_%d", tree_targets[i]);
+        emit(name, &m);
+        free(t);
+    }
+
+    /* No tree: grow the record with a long station id and a long text. */
+    static const int notree_targets[] = { 8163, 8164, 8165, 8190, 8191, 8192, 8193 };
+    char *saved_station = station_id;
+    static char station[8192];
+    char text[4096];
+    memset(text, 'T', 4000);
+    text[4000] = '\0';
+    for (size_t i = 0; i < sizeof(notree_targets) / sizeof(notree_targets[0]); i++) {
+        base_msg(&m);
+        set_text(&m, text);
+        set_meta(&m, "MD", "A6");
+        memset(station, 'S', 10); station[10] = '\0';
+        station_id = station;
+        int l0 = probe_len(m);
+        size_t sl = 10 + (size_t)(notree_targets[i] - l0);
+        memset(station, 'S', sl); station[sl] = '\0';
+        char name[64];
+        snprintf(name, sizeof(name), "boundary_notree_%d", notree_targets[i]);
+        emit(name, &m);
+    }
+
+    /* Tree too big AND the no-tree record too big for the metadata:
+     * both optional parts go, the reception is still sent. */
+    base_msg(&m);
+    set_text(&m, text);
+    set_meta(&m, "MD", "A6");
+    memset(station, 'S', 10); station[10] = '\0';
+    station_id = station;
+    int l0 = probe_len(m);
+    size_t sl = 10 + (size_t)(8170 - l0);
+    memset(station, 'S', sl); station[sl] = '\0';
+    char *big = tree_with_pad(9000);
+    m.arinc622_json = big;
+    emit("boundary_both_dropped", &m);
+    free(big);
+    station_id = saved_station;
+}
+
+/* Escaping boundaries that exist before this change (msg_text must be
+ * byte-identical) plus JSON-significant metadata. */
+static void run_escaping(void) {
+    aero_message_t m;
+    char text[4096];
+
+    base_msg(&m);
+    memset(text, '"', 4095); text[4095] = '\0';
+    set_text(&m, text);
+    set_meta(&m, "MD", "A6");
+    emit("esc_4095_quotes", &m);
+
+    base_msg(&m);
+    text[0] = '\0';
+    for (int i = 0; i < 1000; i++) strcat(text, "AB\r\n");
+    set_text(&m, text);
+    set_meta(&m, "MD", NULL);
+    emit("esc_crlf_heavy", &m);
+
+    base_msg(&m);
+    set_text(&m, "A\x01" "B\x7f" "C");
+    emit("esc_ctrl_in_text", &m);
+
+    base_msg(&m);
+    set_text(&m, "X");
+    set_meta(&m, "\x01\x1f", "\"\\");
+    emit("esc_ctrl_in_meta", &m);
+
+    base_msg(&m);
+    set_text(&m, "X");
+    set_meta(&m, "\x80" "A", "B6");
+    emit("esc_non_ascii_meta", &m);
+
+    base_msg(&m);
+    set_text(&m, "X");
+    set_meta(&m, NULL, "B6");
+    emit("mfi_without_sublabel", &m);
+
+    base_msg(&m);
+    set_text(&m, "");
+    strcpy(m.label, "_d");
+    emit("empty_ack", &m);
+}
+
+int main(void) {
+    fprintf(stderr, "# libacars %s\n", LA_VERSION);
+    json_sock = bind_loopback(&udp_ports[0]);
+    jaero_sock = bind_loopback(&jaero_format_port);
+    feed_init();
+    run_acars_fixtures();
+    run_escaping();
+    run_boundaries();
+    feed_shutdown();
+    close(json_sock);
+    close(jaero_sock);
+    return 0;
+}
