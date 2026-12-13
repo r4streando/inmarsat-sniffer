@@ -15,3 +15,7 @@ up-200s                      in progress  complete         PART1-PART2
 up-280s                      in progress  complete         PART1-PART2
 up-280s+1us                  in progress  skipped          PART2
 up-600s                      in progress  skipped          PART2
+down3-1000s-1260s            in progress  in progress      complete         P1-P2-P3
+down3-1000s-1260s+1us        in progress  in progress      out of sequence  P3
+up3-200s-280s                in progress  in progress      complete         P1-P2-P3
+up3-200s-280s+1us            in progress  in progress      skipped          P3

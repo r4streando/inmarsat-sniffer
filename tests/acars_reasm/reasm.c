@@ -6,14 +6,17 @@
  *
  * Feeds synthetic two-block ACARS messages to la_acars_parse_and_reassemble()
  * with explicit rx timestamps (no wall clock, no sleeps) and prints one line
- * per case: "<case> <status of the second block> <text>". run.sh compares the
- * output with the expected table.
+ * per case: "<case> <status of each block> <text of the last block>". run.sh
+ * compares the output with the expected table. Three-block cases check, in
+ * one context, that the limit counts from the first block.
  *
  * libacars 2.2.3 semantics (reassembly.c la_reasm_timed_out): a fragment is
  * late only if rx > first_fragment_rx + timeout (strictly), measured from the
  * FIRST fragment. A late downlink continuation finds no entry and is
  * "out of sequence"; a late final uplink block starts over and is "skipped".
  */
+#define _GNU_SOURCE
+#include <dlfcn.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -102,6 +105,32 @@ static void two_blocks(const char *name, int down, long late_s, long late_us) {
     la_reasm_ctx_destroy(ctx);
 }
 
+/* Three blocks in one context: the limit counts from the FIRST block, so the
+ * final block can be late although it follows the middle one closely. */
+static void three_blocks(const char *name, int down, long mid_s, long last_s, long last_us) {
+    static int serial;
+    char reg[16], text[64];
+    uint8_t buf[128];
+    size_t n;
+    snprintf(reg, sizeof reg, ".T%05d", ++serial);
+    la_reasm_ctx *ctx = new_ctx();
+    struct timeval tv0 = { .tv_sec = 1800000000, .tv_usec = 0 };
+    struct timeval tv1 = { .tv_sec = tv0.tv_sec + mid_s, .tv_usec = 0 };
+    struct timeval tv2 = { .tv_sec = tv0.tv_sec + last_s, .tv_usec = last_us };
+    const char *s1, *s2, *s3;
+    if (down) {
+        n = frame(buf, reg, '1', "M03AXX0001P1-", 0); s1 = feed(ctx, 1, buf, n, tv0, text, sizeof text);
+        n = frame(buf, reg, '2', "M03BXX0001P2-", 0); s2 = feed(ctx, 1, buf, n, tv1, text, sizeof text);
+        n = frame(buf, reg, '3', "M03CXX0001P3", 1);  s3 = feed(ctx, 1, buf, n, tv2, text, sizeof text);
+    } else {
+        n = frame(buf, reg, 'A', "P1-", 0); s1 = feed(ctx, 0, buf, n, tv0, text, sizeof text);
+        n = frame(buf, reg, 'B', "P2-", 0); s2 = feed(ctx, 0, buf, n, tv1, text, sizeof text);
+        n = frame(buf, reg, 'C', "P3", 1);  s3 = feed(ctx, 0, buf, n, tv2, text, sizeof text);
+    }
+    printf("%-28s %-12s %-16s %-16s %s\n", name, s1, s2, s3, text);
+    la_reasm_ctx_destroy(ctx);
+}
+
 static void single_block(const char *name, int down) {
     uint8_t buf[128];
     char text[64];
@@ -124,7 +153,11 @@ int main(int argc, char **argv) {
     if (mode_satcom) la_reasm_ctx_destroy(new_ctx());
     la_config_get_int("acars_bearer", &bearer);
     printf("acars_bearer %ld\n", bearer);
+    /* From the shared object actually loaded (run.sh compares the file). */
+    Dl_info di;
     fprintf(stderr, "libacars %s\n", LA_VERSION);
+    if (dladdr((void *)la_acars_parse_and_reassemble, &di) && di.dli_fname)
+        fprintf(stderr, "libacars loaded from %s\n", di.dli_fname);
 
     single_block("down-single", 1);
     single_block("up-single", 0);
@@ -142,5 +175,9 @@ int main(int argc, char **argv) {
     two_blocks("up-280s", 0, 280, 0);          /* SATCOM uplink limit */
     two_blocks("up-280s+1us", 0, 280, 1);
     two_blocks("up-600s", 0, 600, 0);
+    three_blocks("down3-1000s-1260s", 1, 1000, 1260, 0);
+    three_blocks("down3-1000s-1260s+1us", 1, 1000, 1260, 1);
+    three_blocks("up3-200s-280s", 0, 200, 280, 0);
+    three_blocks("up3-200s-280s+1us", 0, 200, 280, 1);
     return 0;
 }
