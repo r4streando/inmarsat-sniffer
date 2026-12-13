@@ -337,6 +337,7 @@ static void chan_init_thread(jaero_chan_t *jc)
 #include <libacars/vstring.h>
 #include <libacars/json.h>
 #include <libacars/version.h>
+#include "acars_reasm.h"
 static la_reasm_ctx *acars_reasm_ctx = NULL;
 /* Every Aero channel runs its decoder on its own worker thread, so
  * jaero_acars_data_cb() can run on several threads at once. libacars
@@ -1852,10 +1853,10 @@ int main(int argc, char **argv) {
             if (have_aero) {
                 fprintf(stderr, "Aero decoder: JAERO/AeroL embedded\n");
 #ifdef HAVE_LIBACARS
-                acars_reasm_ctx = la_reasm_ctx_new();
-                if (acars_reasm_ctx)
-                    fprintf(stderr, "libacars %s: ACARS reassembly active\n",
-                            LA_VERSION);
+                /* Before any channel thread exists (they start lazily from
+                 * the main loop): selects the SATCOM timers, then creates
+                 * the shared context. */
+                acars_reasm_ctx = acars_reasm_init(stderr, NULL);
 #endif
             }
         }

@@ -120,6 +120,7 @@ set(SOURCES
     ${PROJECT_SOURCE_DIR}/basestation.c
     ${PROJECT_SOURCE_DIR}/aircraft_db.c
     ${PROJECT_SOURCE_DIR}/acars_position.c
+    ${PROJECT_SOURCE_DIR}/acars_reasm.c
     ${PROJECT_SOURCE_DIR}/waypoint_db.c
     ${PROJECT_SOURCE_DIR}/learned_waypoints.c
     ${PROJECT_SOURCE_DIR}/simd_generic.c
