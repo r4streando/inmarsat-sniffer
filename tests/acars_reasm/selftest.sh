@@ -11,6 +11,10 @@
 #   crash             SATCOM line, then SIGSEGV          -> fail
 #   exit1             SATCOM line, then exit 1           -> fail
 #   hang              SATCOM line, then never exits      -> fail (timeout)
+#   term_resistant    SATCOM line, ignores SIGTERM       -> fail (killed), bounded
+#   fallback_early0   negative control: warning, exit 0 without shutdown -> fail
+#   duplicate         the diagnostic printed twice       -> fail
+#   contradictory     success line, then a fallback line -> fail
 #   wrong_prefix      binary linked to OTHER, -l PREFIX  -> fail
 #   runtime_override  LD_LIBRARY_PATH picks OTHER        -> fail
 #   missing_headers   -l a prefix without headers        -> fail
@@ -54,6 +58,14 @@ case_ positive         0 '^PASS'                                   env FAKE_MODE
 case_ crash            1 'binary exited 139'                       env FAKE_MODE=crash $R -p "$TMP/fake"
 case_ exit1            1 'binary exited 1'                         env FAKE_MODE=exit1 $R -p "$TMP/fake"
 case_ hang             1 'binary exited 124'                       env FAKE_MODE=hang RUN_TIMEOUT=3 $R -p "$TMP/fake"
+start=$(date +%s)
+case_ term_resistant   1 'binary exited 137'                       env FAKE_MODE=termhang RUN_TIMEOUT=2 RUN_KILL_AFTER=2 $R -p "$TMP/fake"
+elapsed=$(( $(date +%s) - start ))
+if [ "$elapsed" -le 30 ]; then echo "ok   term_resistant bounded (${elapsed}s)"; pass=$((pass + 1));
+else echo "FAIL term_resistant took ${elapsed}s"; fail=$((fail + 1)); fi
+case_ fallback_early0  1 'negative control: binary did not reach its normal shutdown' env FAKE_MODE=fallback_early0 $R -p "$TMP/fake"
+case_ duplicate        1 'production: expected exactly one reassembly diagnostic, got 2' env FAKE_MODE=dup $R -p "$TMP/fake"
+case_ contradictory    1 'production: expected exactly one reassembly diagnostic, got 2' env FAKE_MODE=contradict $R -p "$TMP/fake"
 case_ wrong_prefix     1 'binary resolves .*, not the requested'   env FAKE_MODE=ok    $R -p "$TMP/fake_other"
 case_ runtime_override 1 'resolves .*, not the requested'          env LD_LIBRARY_PATH="$OTHER/lib" $R
 case_ missing_headers  1 'requested libacars headers missing'      "$HERE/run.sh" -n -l "$TMP/noheaders"

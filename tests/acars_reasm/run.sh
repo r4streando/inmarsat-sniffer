@@ -13,7 +13,8 @@
 #       (LD_PRELOAD negative control)
 #   -n  build without sanitizers (default: ASan + UBSan)
 #
-# RUN_TIMEOUT (seconds, default 120) bounds each run of the binary.
+# RUN_TIMEOUT (seconds, default 120) bounds each run of the binary; it is
+# killed RUN_KILL_AFTER seconds (default 10) later if it ignores SIGTERM.
 #
 # 1. reasm satcom : contexts from the production acars_reasm_init() must give
 #                   the SATCOM table (uplink 280 s, downlink 1260 s).
@@ -90,12 +91,15 @@ if [ -n "$BINARY" ]; then
     check_linked binary "$BINARY"
     BINARY_LIB=$LINKED
     # Zero samples are enough to reach the Aero startup path; the binary must
-    # then reach end of input and exit 0 within the time limit.
+    # then reach end of input and exit 0 within the time limit. GNU timeout
+    # sends SIGTERM after RUN_TIMEOUT and SIGKILL RUN_KILL_AFTER seconds later,
+    # so a process ignoring SIGTERM cannot hang the runner (exit 137).
     head -c 4000000 /dev/zero > "$TMP/zero.cf32"
     run() {  # run OUTFILE [ENV...] -> sets RC
         out=$1; shift
         set +e
-        env LD_DEBUG=libs LD_DEBUG_OUTPUT="$out.ld" "$@" timeout "${RUN_TIMEOUT:-120}" "$BINARY" \
+        env LD_DEBUG=libs LD_DEBUG_OUTPUT="$out.ld" "$@" \
+            timeout -k "${RUN_KILL_AFTER:-10}" "${RUN_TIMEOUT:-120}" "$BINARY" \
             -f "$TMP/zero.cf32" --format=cf32 --satellite=4F3 > "$out" 2>&1
         RC=$?
         set -e
@@ -103,23 +107,28 @@ if [ -n "$BINARY" ]; then
         [ -n "$loaded" ] && [ "$(readlink -f "$loaded")" = "$BINARY_LIB" ] ||
             die "binary loaded '${loaded:-?}' at run time, expected $BINARY_LIB"
     }
+    # check_run NAME OUTFILE EXPECTED_LINE_REGEX: exit 0, the normal shutdown,
+    # and exactly one reassembly diagnostic, which must be the expected one
+    # (duplicates and contradictory success/fallback lines are rejected).
+    check_run() {
+        name=$1 out=$2 want=$3
+        diag=$(grep -E 'ACARS reassembly|SATCOM timers' "$out" || true)
+        echo "  $diag  [exit $RC]" | sed '2,$s/^/  /'
+        [ "$RC" -eq 0 ] || { tail -20 "$out"; die "$name: binary exited $RC (124 = timeout, 137 = killed after timeout)"; }
+        grep -q '^Shutting down' "$out" || die "$name: binary did not reach its normal shutdown"
+        n=$(printf '%s\n' "$diag" | grep -c . || true)
+        [ "$n" -eq 1 ] || die "$name: expected exactly one reassembly diagnostic, got $n"
+        printf '%s\n' "$diag" | grep -Eqx "$want" || die "$name: unexpected reassembly diagnostic"
+    }
     run "$TMP/prod.out"
-    line=$(grep 'ACARS reassembly active' "$TMP/prod.out" || true)
-    echo "  $line  [exit $RC; libacars loaded from $loaded]"
-    [ "$RC" -eq 0 ] || { tail -20 "$TMP/prod.out"; die "binary exited $RC (124 = timeout)"; }
-    grep -q '^Shutting down' "$TMP/prod.out" || die "binary did not reach its normal shutdown"
-    case $line in
-    *"ACARS reassembly active (SATCOM timers)") echo "ok   production startup selects SATCOM, clean exit" ;;
-    *) die "production startup did not report SATCOM timers" ;;
-    esac
+    echo "  [libacars loaded from $loaded]"
+    check_run "production" "$TMP/prod.out" \
+        'libacars [^ ]+: ACARS reassembly active \(SATCOM timers\)'
+    echo "ok   production startup selects SATCOM, clean exit"
     $CC -shared -fPIC -o "$TMP/noset.so" "$HERE/preload_noset.c" || die "build preload"
     run "$TMP/noset.out" LD_PRELOAD="$TMP/noset.so"
-    line=$(grep 'ACARS reassembly active' "$TMP/noset.out" || true)
-    echo "  $line  [exit $RC]"
-    [ "$RC" -eq 0 ] || { tail -20 "$TMP/noset.out"; die "negative control: binary exited $RC"; }
-    case $line in
-    *"WARNING: SATCOM timers not selected (acars_bearer=1)") echo "ok   ignored setting is reported, not claimed" ;;
-    *) die "negative control: expected a warning with acars_bearer=1" ;;
-    esac
+    check_run "negative control" "$TMP/noset.out" \
+        'libacars [^ ]+: ACARS reassembly active, WARNING: SATCOM timers not selected \(acars_bearer=1\)'
+    echo "ok   ignored setting is reported, not claimed, clean exit"
 fi
 echo PASS
